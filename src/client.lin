@@ -1,0 +1,176 @@
+//! HTTP/TLS Kubernetes API client layer gated behind `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.err
+import grove.http as ghttp
+import std.strings
+
+const DEFAULT_PATCH_CONTENT_TYPE: String = "application/merge-patch+json"
+const USER_AGENT: String = "lin-k8s/0.1.0"
+
+/// Lightweight Kubernetes REST & Watch API client backed by `grove.http` and pure-Lin `tls`.
+pub struct K8sClient {
+	pub config: KubeConfig
+	httpClient: ghttp.Client
+}
+
+fun MapGroveError(e: err.GroveError) -> K8sError {
+	let kind = match e.kind {
+		.InvalidConfig => K8sErrorKind.InvalidConfig
+		.InvalidInput => K8sErrorKind.InvalidName
+		.NotFound => K8sErrorKind.NotFound
+		.Parse => K8sErrorKind.Parse
+		.LimitExceeded => K8sErrorKind.LimitExceeded
+		.Timeout => K8sErrorKind.Timeout
+		.Http => K8sErrorKind.Http
+		_ => K8sErrorKind.Io
+	}
+	K8sError.New(kind, e.message)
+}
+
+fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
+	let status = resp.status
+	if status >= 200 && status < 300 { return .Ok(resp.Text()) }
+	let body = resp.Text()
+	let detail = if body.Len() > 256 { String.FromBytes(body.Bytes()[0..256]) } else { body }
+	let msg = if detail.Len() > 0 {
+		"HTTP " + status.ToString() + ": " + detail
+	} else if resp.statusText.Len() > 0 {
+		"HTTP " + status.ToString() + " " + resp.statusText
+	} else {
+		"HTTP " + status.ToString()
+	}
+	if status == 401 || status == 403 {
+		return .Err(K8sError.NewWithStatus(.Auth, status, msg))
+	}
+	if status == 404 { return .Err(K8sError.NewWithStatus(.NotFound, status, msg)) }
+	if status == 409 { return .Err(K8sError.NewWithStatus(.Conflict, status, msg)) }
+	if status == 408 || status == 504 {
+		return .Err(K8sError.NewWithStatus(.Timeout, status, msg))
+	}
+	.Err(K8sError.NewWithStatus(.Http, status, msg))
+}
+
+def K8sClient {
+	/// Constructs a validated `K8sClient` from `cfg`.
+	/// Redirect following is disabled so bearer tokens are never forwarded across hosts.
+	pub fun New(cfg: KubeConfig) -> K8sClient ! K8sError {
+		try cfg.Validate()
+		let serverUrl = try ValidateServerUrl(cfg.serverUrl)
+		let normalized = KubeConfig{
+			serverUrl: serverUrl
+			bearerToken: cfg.bearerToken
+			caPem: cfg.caPem
+			defaultNamespace: cfg.defaultNamespace
+			limits: cfg.limits
+		}
+		let opts = ghttp.ClientOptions{
+			userAgent: USER_AGENT
+			connectTimeoutMs: cfg.limits.timeoutMs
+			ioTimeoutMs: cfg.limits.timeoutMs
+			maxResponseBytes: cfg.limits.maxResponseBytes
+			followRedirects: false
+			maxRedirects: 0
+			customRootCasPem: cfg.caPem
+			insecureSkipVerify: false
+		}
+		let httpClient = match ghttp.Client.New(opts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		.Ok(K8sClient{ config: normalized; httpClient: httpClient })
+	}
+
+	/// Builds an authenticated `RequestBuilder` with standard Kubernetes headers.
+	fun PrepareRequest(self, method: String, fullUrl: String) -> ghttp.RequestBuilder {
+		var req = self.httpClient.Request(method, fullUrl).Header("Accept", "application/json")
+		if self.config.bearerToken.Len() > 0 {
+			req = req.BearerAuth(self.config.bearerToken)
+		}
+		req
+	}
+
+	/// Fetches a single resource object as raw JSON (`GET <apiPath>/[namespaces/<ns>/]<resource>/<name>`).
+	pub fun GetResource(self, apiPath: String, namespace: String, resource: String, name: String) -> String ! K8sError {
+		if name.Len() == 0 {
+			return .Err(K8sError.New(.InvalidName, "resource name must not be empty"))
+		}
+		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
+		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
+	/// Lists resources as raw JSON (`GET <apiPath>/[namespaces/<ns>/]<resource>[?labelSelector=...]`).
+	pub fun ListResources(self, apiPath: String, namespace: String, resource: String, labelSelector: String) -> String ! K8sError {
+		let fullUrl = try BuildListUrl(self.config.serverUrl, apiPath, namespace, resource, labelSelector)
+		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
+	/// Creates a resource from a JSON body (`POST <apiPath>/[namespaces/<ns>/]<resource>`).
+	pub fun CreateResource(self, apiPath: String, namespace: String, resource: String, bodyJson: String) -> String ! K8sError {
+		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, "")
+		let resp = match self.PrepareRequest("POST", fullUrl).JsonBody(bodyJson).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
+	/// Patches a resource using RFC 7396 JSON Merge Patch (`application/merge-patch+json`).
+	pub fun PatchResource(self, apiPath: String, namespace: String, resource: String, name: String, patchJson: String) -> String ! K8sError {
+		self.PatchResourceWithType(apiPath, namespace, resource, name, DEFAULT_PATCH_CONTENT_TYPE, patchJson)
+	}
+
+	/// Patches a resource with an explicit Kubernetes patch content type (for example `application/strategic-merge-patch+json`).
+	pub fun PatchResourceWithType(self, apiPath: String, namespace: String, resource: String, name: String, contentType: String, patchJson: String) -> String ! K8sError {
+		if name.Len() == 0 {
+			return .Err(K8sError.New(.InvalidName, "resource name must not be empty"))
+		}
+		try ValidateHeaderToken(contentType, "patchContentType")
+		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
+		let bodyBytes = List[U8].WithCapacity(patchJson.Len())
+		bodyBytes.AppendSlice(patchJson.Bytes())
+		let resp = match self.PrepareRequest("PATCH", fullUrl).BytesBody(contentType, bodyBytes).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
+	/// Deletes a resource object (`DELETE <apiPath>/[namespaces/<ns>/]<resource>/<name>`).
+	pub fun DeleteResource(self, apiPath: String, namespace: String, resource: String, name: String) -> String ! K8sError {
+		if name.Len() == 0 {
+			return .Err(K8sError.New(.InvalidName, "resource name must not be empty"))
+		}
+		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
+		let resp = match self.PrepareRequest("DELETE", fullUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
+	/// Requests a bounded Watch stream (`?watch=true`) and parses the returned NDJSON events.
+	pub fun WatchResources(self, apiPath: String, namespace: String, resource: String, resourceVersion: String, timeoutSeconds: I64, labelSelector: String) -> List[WatchEvent] ! K8sError {
+		let fullUrl = try BuildWatchUrl(self.config.serverUrl, apiPath, namespace, resource, resourceVersion, timeoutSeconds, labelSelector)
+		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		let body = try MapStatusResponse(resp)
+		ParseWatchNdjson(body, self.config.limits)
+	}
+
+	/// Closes idle pooled keep-alive connections held by the underlying HTTP client.
+	pub fun CloseIdleConnections(self) {
+		self.httpClient.CloseIdleConnections()
+	}
+}

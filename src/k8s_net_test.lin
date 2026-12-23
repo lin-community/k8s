@@ -1,0 +1,584 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_FS)
+
+import std.fs
+import std.net
+import std.path
+import std.strings
+import std.testing
+import std.time
+import tls
+
+fun FindSubBytes(hay: Slice[U8], needle: Slice[U8]) -> I64 {
+	let hLen = hay.Len()
+	let nLen = needle.Len()
+	if nLen == 0 { return 0 }
+	if hLen < nLen { return -1 }
+	var i: I64 = 0
+	for i <= hLen - nLen {
+		var ok = true
+		var j: I64 = 0
+		for j < nLen {
+			if hay[i + j] != needle[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return i }
+		i += 1
+	}
+	-1
+}
+
+fun ReadHttpRequest(stream: net.TcpStream) -> struct(String, String) ! String {
+	var s = stream
+	let buf: List[U8] = []
+	let delimBytes = "\r\n\r\n".Bytes()
+	var headerEnd: I64 = -1
+	for headerEnd < 0 {
+		let n = match s.Read(buf, 16384) {
+			.Ok(k) => k
+			.Err(e) => return .Err(e.ToString())
+		}
+		if n == 0 { return .Err("eof before headers") }
+		headerEnd = FindSubBytes(buf.AsSlice(), delimBytes)
+		if buf.Len() > 65536 { return .Err("headers too large") }
+	}
+	let head = String.FromBytes(buf.AsSlice()[0..headerEnd])
+	var contentLen: I64 = 0
+	let lines = head.Split("\r\n")
+	var i: I64 = 1
+	for i < lines.Len() {
+		let ln = lines[i]
+		let lower = ln.ToAsciiLower()
+		if lower.StartsWith("content-length:") {
+			let v = ln.Slice(15, ln.Len()).Trim()
+			contentLen = I64.Parse(v) ?? 0
+		}
+		i += 1
+	}
+	let total = headerEnd + 4 + contentLen
+	for buf.Len() < total {
+		let n = match s.Read(buf, 16384) {
+			.Ok(k) => k
+			.Err(e) => return .Err(e.ToString())
+		}
+		if n == 0 { return .Err("eof before body") }
+	}
+	let body = String.FromBytes(buf.AsSlice()[headerEnd + 4..total])
+	.Ok(.(head, body))
+}
+
+fun WriteHttpResponse(stream: net.TcpStream, status: I64, reason: String, contentType: String, body: String, extraHeader: String) -> Bool {
+	var s = stream
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	sb.Append(status.ToString())
+	sb.Append(" ")
+	sb.Append(reason)
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(contentType)
+	sb.Append("\r\nContent-Length: ")
+	sb.Append(body.Len().ToString())
+	if extraHeader.Len() > 0 {
+		sb.Append("\r\n")
+		sb.Append(extraHeader)
+	}
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	sb.Append(body)
+	let raw = sb.Build()
+	let slice = raw.Bytes()
+	var off: I64 = 0
+	var ok = true
+	for off < slice.Len() {
+		match s.Write(slice[off..slice.Len()]) {
+			.Ok(w) => {
+				if w <= 0 {
+					ok = false
+					break
+				}
+				off += w
+			}
+			.Err(_) => {
+				ok = false
+				break
+			}
+		}
+	}
+	ok
+}
+
+fun WriteHttpResponseTls(var conn: tls.TlsStream, status: I64, reason: String, body: String) -> Bool {
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	sb.Append(status.ToString())
+	sb.Append(" ")
+	sb.Append(reason)
+	sb.Append("\r\nContent-Type: application/json\r\nContent-Length: ")
+	sb.Append(body.Len().ToString())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	sb.Append(body)
+	let raw = sb.Build()
+	let payload = List[U8].WithCapacity(raw.Len())
+	payload.AppendSlice(raw.Bytes())
+	var ok = false
+	match conn.WriteAll(payload) {
+		.Ok(_) => {
+			ok = true
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	ok
+}
+
+fun AssertNetErrKind(t: ^testing.Test, err: K8sError, expected: K8sErrorKind, label: String) {
+	t.Equal(err.KindName(), K8sError.New(expected, "").KindName(), label + ": " + err.ToString())
+}
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 — place concurrent --race test first in file.
+@Test
+fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+	let workerCount: I64 = 4
+	let reqsPerWorker: I64 = 15
+	let totalReqs = workerCount * reqsPerWorker
+
+	let srvTask = spawn {
+		var handled: I64 = 0
+		var ok = true
+		for handled < totalReqs {
+			match listener.Accept() {
+				.Ok(tcp0) => {
+					var tcp = tcp0
+					match ReadHttpRequest(tcp) {
+						.Ok(req) => {
+							if !req.0.Contains("Authorization: Bearer race-token") {
+								ok = false
+							}
+							if !WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"kind\":\"Pod\",\"ok\":true}", "") {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					tcp.Close()
+					handled += 1
+				}
+				.Err(_) => {
+					ok = false
+					break
+				}
+			}
+		}
+		ok
+	}
+
+	let cfg = KubeConfig{
+		serverUrl: "http://127.0.0.1:" + port.ToString()
+		bearerToken: "race-token"
+		limits: K8sLimits{ timeoutMs: 5000 }
+	}
+	let client = match K8sClient.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("K8sClient.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let workers: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workerCount {
+		let c = client
+		let wi = w
+		let task = spawn {
+			var successes: I64 = 0
+			var j: I64 = 0
+			for j < reqsPerWorker {
+				let name = "pod-" + wi.ToString() + "-" + j.ToString()
+				match c.GetResource("/api/v1", "default", "pods", name) {
+					.Ok(body) => {
+						if body.Contains("\"ok\":true") {
+							successes += 1
+						}
+					}
+					.Err(_) => .()
+				}
+				j += 1
+			}
+			successes
+		}
+		workers.Push(task)
+		w += 1
+	}
+
+	var totalOk: I64 = 0
+	for wt in workers {
+		totalOk += wt.Join()
+	}
+	client.CloseIdleConnections()
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Equal(totalOk, totalReqs, "all concurrent requests should succeed")
+	t.Assert(srvOk, "concurrent mock server should succeed")
+}
+
+@Test
+fun TestLoopbackCrudPatchWatchAndStatusErrors(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+		var ok = true
+		var step: I64 = 0
+		for step < 10 {
+			match listener.Accept() {
+				.Ok(tcp0) => {
+					var tcp = tcp0
+					match ReadHttpRequest(tcp) {
+						.Ok(req) => {
+							let head = req.0
+							let body = req.1
+							let line0 = head.Split("\r\n")[0]
+							if step == 0 {
+								if !line0.StartsWith("GET /api/v1/namespaces/default/pods/web-0 ") || !head.Contains("Authorization: Bearer secret-tok") {
+									ok = false
+								}
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"metadata\":{\"name\":\"web-0\"}}", "")
+							} else if step == 1 {
+								if !line0.StartsWith("GET /api/v1/namespaces/default/pods?labelSelector=app%3Dweb ") {
+									ok = false
+								}
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"items\":[]}", "")
+							} else if step == 2 {
+								if !line0.StartsWith("POST /api/v1/namespaces/default/pods ") || !body.Contains("\"name\":\"web-1\"") {
+									ok = false
+								}
+								_ = WriteHttpResponse(tcp, 201, "Created", "application/json", "{\"metadata\":{\"name\":\"web-1\"}}", "")
+							} else if step == 3 {
+								if !line0.StartsWith("PATCH /api/v1/namespaces/default/pods/web-1 ") || !head.ToAsciiLower().Contains("content-type: application/merge-patch+json") || !body.Contains("replicas") {
+									ok = false
+								}
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"spec\":{\"replicas\":3}}", "")
+							} else if step == 4 {
+								if !line0.StartsWith("DELETE /api/v1/namespaces/default/pods/web-1 ") {
+									ok = false
+								}
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"status\":\"Success\"}", "")
+							} else if step == 5 {
+								if !line0.Contains("watch=true") || !line0.Contains("resourceVersion=10") || !line0.Contains("timeoutSeconds=5") {
+									ok = false
+								}
+								let ndjson = "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"11\"}}}\n{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"12\"}}}\n"
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", ndjson, "")
+							} else if step == 6 {
+								_ = WriteHttpResponse(tcp, 401, "Unauthorized", "application/json", "{\"message\":\"unauthorized\"}", "")
+							} else if step == 7 {
+								_ = WriteHttpResponse(tcp, 404, "Not Found", "application/json", "{\"message\":\"not found\"}", "")
+							} else if step == 8 {
+								_ = WriteHttpResponse(tcp, 409, "Conflict", "application/json", "{\"message\":\"conflict\"}", "")
+							} else {
+								// Redirect must NOT be followed (prevent Bearer token leak).
+								_ = WriteHttpResponse(tcp, 302, "Found", "text/plain", "", "Location: http://127.0.0.1:9/leak")
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					tcp.Close()
+				}
+				.Err(_) => {
+					ok = false
+					break
+				}
+			}
+			step += 1
+		}
+		ok
+	}
+
+	let cfg = KubeConfig{
+		serverUrl: "http://127.0.0.1:" + port.ToString()
+		bearerToken: "secret-tok"
+		limits: K8sLimits{ timeoutMs: 3000 }
+	}
+	let client = match K8sClient.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("K8sClient.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	match client.GetResource("/api/v1", "default", "pods", "web-0") {
+		.Ok(s) => t.Assert(s.Contains("web-0"), "get pod")
+		.Err(e) => t.Fail("GetResource failed: " + e.ToString())
+	}
+	match client.ListResources("/api/v1", "default", "pods", "app=web") {
+		.Ok(s) => t.Assert(s.Contains("items"), "list pods")
+		.Err(e) => t.Fail("ListResources failed: " + e.ToString())
+	}
+	match client.CreateResource("/api/v1", "default", "pods", "{\"metadata\":{\"name\":\"web-1\"}}") {
+		.Ok(s) => t.Assert(s.Contains("web-1"), "create pod")
+		.Err(e) => t.Fail("CreateResource failed: " + e.ToString())
+	}
+	match client.PatchResource("/api/v1", "default", "pods", "web-1", "{\"spec\":{\"replicas\":3}}") {
+		.Ok(s) => t.Assert(s.Contains("3"), "patch pod")
+		.Err(e) => t.Fail("PatchResource failed: " + e.ToString())
+	}
+	match client.DeleteResource("/api/v1", "default", "pods", "web-1") {
+		.Ok(s) => t.Assert(s.Contains("Success"), "delete pod")
+		.Err(e) => t.Fail("DeleteResource failed: " + e.ToString())
+	}
+	match client.WatchResources("/api/v1", "default", "pods", "10", 5, "") {
+		.Ok(events) => {
+			t.Equal(events.Len(), 2)
+			t.Equal(events[0].kind.WireName(), "ADDED")
+			t.Equal(LatestResourceVersion(events.AsSlice()), "12")
+		}
+		.Err(e) => t.Fail("WatchResources failed: " + e.ToString())
+	}
+	match client.GetResource("/api/v1", "default", "pods", "unauth") {
+		.Ok(_) => t.Fail("expected 401 Auth error")
+		.Err(e) => {
+			AssertNetErrKind(t, e, .Auth, "401")
+			t.Equal(e.statusCode, 401)
+		}
+	}
+	match client.GetResource("/api/v1", "default", "pods", "missing") {
+		.Ok(_) => t.Fail("expected 404 NotFound error")
+		.Err(e) => {
+			AssertNetErrKind(t, e, .NotFound, "404")
+			t.Equal(e.statusCode, 404)
+		}
+	}
+	match client.CreateResource("/api/v1", "default", "pods", "{}") {
+		.Ok(_) => t.Fail("expected 409 Conflict error")
+		.Err(e) => {
+			AssertNetErrKind(t, e, .Conflict, "409")
+			t.Equal(e.statusCode, 409)
+		}
+	}
+	match client.GetResource("/api/v1", "default", "pods", "redir") {
+		.Ok(_) => t.Fail("expected 302 redirect not to be followed")
+		.Err(e) => {
+			AssertNetErrKind(t, e, .Http, "302")
+			t.Equal(e.statusCode, 302)
+		}
+	}
+
+	// Ensure traversal is blocked before any network call.
+	match client.GetResource("/api/v1", "default", "pods", "../secrets") {
+		.Ok(_) => t.Fail("traversal should fail")
+		.Err(e) => AssertNetErrKind(t, e, .InvalidName, "client traversal")
+	}
+
+	client.CloseIdleConnections()
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Assert(srvOk, "loopback mock server checks failed")
+}
+
+@Test
+fun TestLoopbackHttpsWithCustomCaAndUntrustedRejection(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed cert failed: " + e)
+			return
+		}
+	}
+	srvCfg.readTimeoutMs = 2000
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+		var ok = true
+		var i: I64 = 0
+		for i < 2 {
+			match listener.Accept() {
+				.Ok(tcp) => {
+					match tls.TlsServer.Accept(tcp, srvCfg) {
+						.Ok(conn0) => {
+							var conn = conn0
+							let buf: List[U8] = []
+							let delim = "\r\n\r\n".Bytes()
+							var hdrEnd: I64 = -1
+							for hdrEnd < 0 {
+								match conn.Read(8192) {
+									.Ok(chunk) => {
+										if chunk.Len() == 0 { break }
+										buf.AppendAll(chunk)
+										hdrEnd = FindSubBytes(buf.AsSlice(), delim)
+									}
+									.Err(_) => break
+								}
+							}
+							if hdrEnd >= 0 {
+								let head = String.FromBytes(buf.AsSlice()[0..hdrEnd])
+								if !head.Contains("Authorization: Bearer tls-tok") {
+									ok = false
+								}
+								_ = WriteHttpResponseTls(var conn, 200, "OK", "{\"secure\":true}")
+							}
+							conn.Close()
+						}
+						.Err(_) => {
+							// Expected when untrusted client aborts TLS handshake.
+							.()
+						}
+					}
+				}
+				.Err(_) => break
+			}
+			i += 1
+		}
+		ok
+	}
+
+	let trustedCfg = KubeConfig{
+		serverUrl: "https://127.0.0.1:" + port.ToString()
+		bearerToken: "tls-tok"
+		caPem: certPem
+		limits: K8sLimits{ timeoutMs: 3000 }
+	}
+	let trustedClient = match K8sClient.New(trustedCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("trusted client init failed: " + e.ToString())
+			return
+		}
+	}
+	match trustedClient.GetResource("/api/v1", "default", "pods", "secure-pod") {
+		.Ok(body) => t.Assert(body.Contains("\"secure\":true"), "trusted HTTPS response")
+		.Err(e) => t.Fail("trusted HTTPS request failed: " + e.ToString())
+	}
+	trustedClient.CloseIdleConnections()
+
+	// Without custom CA, self-signed server certificate must be rejected.
+	let untrustedCfg = KubeConfig{
+		serverUrl: "https://127.0.0.1:" + port.ToString()
+		bearerToken: "tls-tok"
+		limits: K8sLimits{ timeoutMs: 3000 }
+	}
+	let untrustedClient = match K8sClient.New(untrustedCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("untrusted client init failed: " + e.ToString())
+			return
+		}
+	}
+	match untrustedClient.GetResource("/api/v1", "default", "pods", "secure-pod") {
+		.Ok(_) => t.Fail("untrusted self-signed TLS cert should be rejected")
+		.Err(e) => AssertNetErrKind(t, e, .Io, "untrusted CA")
+	}
+	untrustedClient.CloseIdleConnections()
+
+	listener.Close()
+	let srvOk = srvTask.Join()
+	t.Assert(srvOk, "HTTPS loopback server failed")
+}
+
+@Test
+fun TestFromInClusterDirWithTempDir(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let base = path.Path.New(dir)
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("kubernetes.default.svc", ["kubernetes.default.svc"], ["10.96.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("cert gen failed: " + e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	match fs.WriteText(base.Join("token").AsString(), "in-cluster-jwt-token\n") {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail("write token failed: " + e.ToString())
+			return
+		}
+	}
+	match fs.WriteText(base.Join("ca.crt").AsString(), caPem) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail("write ca.crt failed: " + e.ToString())
+			return
+		}
+	}
+	match fs.WriteText(base.Join("namespace").AsString(), "payments\n") {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail("write namespace failed: " + e.ToString())
+			return
+		}
+	}
+
+	let cfg = match KubeConfig.FromInClusterDir(dir, "10.96.0.1", "443") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("FromInClusterDir failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cfg.serverUrl, "https://10.96.0.1:443")
+	t.Equal(cfg.bearerToken, "in-cluster-jwt-token")
+	t.Equal(cfg.defaultNamespace, "payments")
+	t.Assert(cfg.caPem.Contains("BEGIN CERTIFICATE"), "ca.crt loaded")
+
+	// IPv6 host brackets automatically
+	let v6Cfg = match KubeConfig.FromInClusterDir(dir, "fd00::1", "6443") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 FromInClusterDir failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(v6Cfg.serverUrl, "https://[fd00::1]:6443")
+
+	// Missing host fails cleanly
+	match KubeConfig.FromInClusterDir(dir, "", "443") {
+		.Ok(_) => t.Fail("missing host should fail")
+		.Err(e) => AssertNetErrKind(t, e, .InvalidConfig, "missing host")
+	}
+
+	// Missing token directory fails with Io
+	match KubeConfig.FromInClusterDir(base.Join("does-not-exist").AsString(), "10.96.0.1", "443") {
+		.Ok(_) => t.Fail("missing dir should fail")
+		.Err(e) => AssertNetErrKind(t, e, .Io, "missing dir")
+	}
+}

@@ -1,0 +1,90 @@
+//! In-cluster ServiceAccount `KubeConfig` loader gated behind `BuildTarget.HAS_FS`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.os
+import std.path
+import std.strings
+
+/// Standard Kubernetes mounted ServiceAccount directory inside a Pod.
+pub const DEFAULT_SERVICE_ACCOUNT_DIR: String = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+fun ReadBoundedFileText(filePath: String, maxBytes: I64, label: String) -> String ! K8sError {
+	let meta = match fs.Stat(filePath) {
+		.Ok(m) => m
+		.Err(e) => return .Err(K8sError.New(.Io, "failed to stat in-cluster " + label + ": " + e.ToString()))
+	}
+	if !meta.isFile {
+		return .Err(K8sError.New(.InvalidConfig, "in-cluster " + label + " is not a regular file"))
+	}
+	if meta.size > maxBytes {
+		return .Err(K8sError.New(.LimitExceeded, "in-cluster " + label + " exceeds maxConfigBytes"))
+	}
+	match fs.ReadText(filePath) {
+		.Ok(text) => .Ok(text)
+		.Err(e) => .Err(K8sError.New(.Io, "failed to read in-cluster " + label + ": " + e.ToString()))
+	}
+}
+
+fun FormatInClusterServerUrl(host: String, port: String) -> String ! K8sError {
+	let h = host.Trim()
+	let p = port.Trim()
+	if h.Len() == 0 {
+		return .Err(K8sError.New(.InvalidConfig, "KUBERNETES_SERVICE_HOST is missing or empty"))
+	}
+	if p.Len() == 0 {
+		return .Err(K8sError.New(.InvalidConfig, "KUBERNETES_SERVICE_PORT is missing or empty"))
+	}
+	let raw = if h.Contains(":") && !h.StartsWith("[") { "https://[" + h + "]:" + p } else { "https://" + h + ":" + p }
+	ValidateServerUrl(raw)
+}
+
+def KubeConfig {
+	/// Loads Kubernetes configuration from the standard Pod ServiceAccount directory
+	/// and `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` environment variables.
+	pub fun FromInCluster() -> KubeConfig ! K8sError {
+		let host = os.LookupEnv("KUBERNETES_SERVICE_HOST") ?? ""
+		let port = os.LookupEnv("KUBERNETES_SERVICE_PORT") ?? ""
+		KubeConfig.FromInClusterDir(DEFAULT_SERVICE_ACCOUNT_DIR, host, port)
+	}
+
+	/// Loads Kubernetes configuration from an explicit ServiceAccount directory, host, and port.
+	pub fun FromInClusterDir(saDir: String, host: String, port: String) -> KubeConfig ! K8sError {
+		let limits = K8sLimits.Default()
+		let serverUrl = try FormatInClusterServerUrl(host, port)
+		let base = path.Path.New(saDir)
+
+		let tokenPath = base.Join("token").AsString()
+		let tokenRaw = try ReadBoundedFileText(tokenPath, limits.maxConfigBytes, "token")
+		let token = tokenRaw.Trim()
+		if token.Len() == 0 {
+			return .Err(K8sError.New(.InvalidConfig, "in-cluster token file is empty"))
+		}
+		try ValidateHeaderToken(token, "bearerToken")
+
+		let caPath = base.Join("ca.crt").AsString()
+		let caPem = try ReadBoundedFileText(caPath, limits.maxConfigBytes, "ca.crt")
+
+		var ns = "default"
+		let nsPath = base.Join("namespace").AsString()
+		if fs.Exists(nsPath) {
+			let nsRaw = try ReadBoundedFileText(nsPath, 256, "namespace")
+			let nsTrimmed = nsRaw.Trim()
+			if nsTrimmed.Len() > 0 {
+				try ValidateNamespace(nsTrimmed)
+				ns = nsTrimmed
+			}
+		}
+
+		let cfg = KubeConfig{
+			serverUrl: serverUrl
+			bearerToken: token
+			caPem: caPem
+			defaultNamespace: ns
+			limits: limits
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+}

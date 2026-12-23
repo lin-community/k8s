@@ -1,0 +1,97 @@
+//! Structured error types and pre-allocation limits for the pure-Lin Kubernetes client.
+
+/// Categories of errors returned by `k8s` operations.
+pub enum K8sErrorKind {
+	InvalidConfig
+	InvalidName
+	Auth
+	NotFound
+	Conflict
+	Http
+	Parse
+	LimitExceeded
+	Timeout
+	Io
+}
+
+/// Structured error returned by all `k8s` operations.
+pub struct K8sError {
+	pub kind: K8sErrorKind
+	pub statusCode: I64 = 0
+	pub message: String
+}
+
+def K8sError {
+	/// Creates a new `K8sError` without an HTTP status code.
+	pub fun New(kind: K8sErrorKind, message: String) -> K8sError {
+		K8sError{ kind: kind; statusCode: 0; message: message }
+	}
+
+	/// Creates a new `K8sError` associated with an HTTP status code.
+	pub fun NewWithStatus(kind: K8sErrorKind, statusCode: I64, message: String) -> K8sError {
+		K8sError{ kind: kind; statusCode: statusCode; message: message }
+	}
+
+	/// Returns the canonical variant name of `self.kind`.
+	pub fun KindName(self) -> String {
+		match self.kind {
+			.InvalidConfig => "InvalidConfig"
+			.InvalidName => "InvalidName"
+			.Auth => "Auth"
+			.NotFound => "NotFound"
+			.Conflict => "Conflict"
+			.Http => "Http"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Io => "Io"
+		}
+	}
+}
+
+def K8sError: ToString {
+	/// Formats as `"k8s [<Kind>]: <message>"` or `"k8s [<Kind> <status>]: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.statusCode > 0 {
+			"k8s [" + self.KindName() + " " + self.statusCode.ToString() + "]: " + self.message
+		} else {
+			"k8s [" + self.KindName() + "]: " + self.message
+		}
+	}
+}
+
+/// Pre-allocation safety limits and timeouts for Kubernetes API requests, kubeconfig, and Watch parsing.
+pub struct K8sLimits {
+	pub maxResponseBytes: I64 = 33554432
+	pub maxWatchLineBytes: I64 = 4194304
+	pub timeoutMs: I64 = 15000
+	pub maxConfigBytes: I64 = 4194304
+	pub maxWatchEvents: I64 = 100000
+}
+
+def K8sLimits {
+	/// Returns default safety limits suitable for Kubernetes API calls.
+	pub fun Default() -> K8sLimits {
+		K8sLimits{}
+	}
+
+	/// Validates that all configured limits are strictly positive.
+	pub fun Validate(self) -> Unit ! K8sError {
+		if self.maxResponseBytes <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "maxResponseBytes must be > 0"))
+		}
+		if self.maxWatchLineBytes <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "maxWatchLineBytes must be > 0"))
+		}
+		if self.timeoutMs <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "timeoutMs must be > 0"))
+		}
+		if self.maxConfigBytes <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "maxConfigBytes must be > 0"))
+		}
+		if self.maxWatchEvents <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "maxWatchEvents must be > 0"))
+		}
+		.Ok(.())
+	}
+}

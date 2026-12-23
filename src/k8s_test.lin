@@ -1,0 +1,383 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.strings
+import std.testing
+import tls
+
+fun MakeSelfSignedPemForTest() -> String ! String {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("kubernetes.local", ["kubernetes.local"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e)
+	}
+	.Ok(tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0]))
+}
+
+fun SampleKubeconfigWithCa(caPem: String) -> String {
+	let caB64 = encoding.Base64Encode(caPem.Bytes())
+	"""
+		apiVersion: v1
+		kind: Config
+		current-context: prod-ctx
+		clusters:
+		- name: prod
+		  cluster:
+		    server: https://127.0.0.1:6443/
+		    certificate-authority-data: 
+		""" + caB64 + "\ncontexts:\n- name: dev-ctx\n  context:\n    cluster: dev\n    user: dev-user\n    namespace: dev\n- name: prod-ctx\n  context:\n    cluster: prod\n    user: prod-user\n    namespace: kube-system\nusers:\n- name: prod-user\n  user:\n    token: eyJhbGciOiJub25lIn0.test.sig\n"
+}
+
+fun AssertErrKind(t: ^testing.Test, err: K8sError, expected: K8sErrorKind, label: String) {
+	t.Equal(err.KindName(), K8sError.New(expected, "").KindName(), label + ": " + err.ToString())
+}
+
+@Test
+fun TestErrorFormattingAndLimitsValidation(t: ^testing.Test) {
+	let e1 = K8sError.New(.InvalidName, "bad pod")
+	t.Equal(e1.ToString(), "k8s [InvalidName]: bad pod")
+	let e2 = K8sError.NewWithStatus(.NotFound, 404, "missing")
+	t.Equal(e2.statusCode, 404)
+	t.Equal(e2.ToString(), "k8s [NotFound 404]: missing")
+
+	let defaults = K8sLimits.Default()
+	match defaults.Validate() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("default limits should validate: " + e.ToString())
+	}
+
+	let badResp = K8sLimits{ maxResponseBytes: 0 }
+	match badResp.Validate() {
+		.Ok(_) => t.Fail("expected maxResponseBytes=0 to fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "maxResponseBytes=0")
+	}
+
+	let badLine = K8sLimits{ maxWatchLineBytes: -1 }
+	match badLine.Validate() {
+		.Ok(_) => t.Fail("expected maxWatchLineBytes=-1 to fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "maxWatchLineBytes=-1")
+	}
+
+	let badTimeout = K8sLimits{ timeoutMs: 0 }
+	match badTimeout.Validate() {
+		.Ok(_) => t.Fail("expected timeoutMs=0 to fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "timeoutMs=0")
+	}
+}
+
+@Test
+fun TestParseKubeconfigYamlWithCaAndContextFallback(t: ^testing.Test) {
+	let caPem = match MakeSelfSignedPemForTest() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("cert gen failed: " + e)
+			return
+		}
+	}
+	let yamlSrc = SampleKubeconfigWithCa(caPem)
+	let cfg = match KubeConfig.ParseYaml(yamlSrc) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseYaml failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cfg.serverUrl, "https://127.0.0.1:6443")
+	t.Equal(cfg.bearerToken, "eyJhbGciOiJub25lIn0.test.sig")
+	t.Equal(cfg.defaultNamespace, "kube-system")
+	t.Assert(cfg.caPem.Contains("BEGIN CERTIFICATE"), "CA PEM decoded")
+
+	// Missing current-context falls back to first context, missing namespace defaults to "default".
+	let minimal = "apiVersion: v1\nkind: Config\nclusters:\n- name: local\n  cluster:\n    server: http://127.0.0.1:8080\ncontexts:\n- name: local\n  context:\n    cluster: local\n    user: admin\nusers:\n- name: admin\n  user:\n    token: tok-123\n"
+	let mCfg = match KubeConfig.ParseYaml(minimal) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("minimal ParseYaml failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(mCfg.serverUrl, "http://127.0.0.1:8080")
+	t.Equal(mCfg.defaultNamespace, "default")
+	t.Equal(mCfg.bearerToken, "tok-123")
+	t.Equal(mCfg.caPem, "")
+}
+
+@Test
+fun TestParseKubeconfigRejectsMalformedAndAdversarial(t: ^testing.Test) {
+	// Empty
+	match KubeConfig.ParseYaml("") {
+		.Ok(_) => t.Fail("empty kubeconfig should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "empty kubeconfig")
+	}
+
+	// Size limit boundary
+	let tiny = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: http://127.0.0.1:8080\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	let exactLim = K8sLimits{ maxConfigBytes: tiny.Len() }
+	match KubeConfig.ParseYamlWithLimits(tiny, exactLim) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("exact maxConfigBytes should pass: " + e.ToString())
+	}
+	let overLim = K8sLimits{ maxConfigBytes: tiny.Len() - 1 }
+	match KubeConfig.ParseYamlWithLimits(tiny, overLim) {
+		.Ok(_) => t.Fail("over maxConfigBytes should fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "over maxConfigBytes")
+	}
+
+	// Invalid CA base64 (quoted so YAML parses it as string, not tag)
+	let badB64 = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: \"!!!not-base64!!!\"\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	match KubeConfig.ParseYaml(badB64) {
+		.Ok(_) => t.Fail("bad base64 CA should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "bad base64 CA")
+	}
+
+	// Non-string CA value rejected
+	let intCa = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: 12345\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	match KubeConfig.ParseYaml(intCa) {
+		.Ok(_) => t.Fail("non-string CA should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "non-string CA")
+	}
+
+	// Valid base64 but not PEM certificate
+	let notPem = encoding.Base64Encode("not a certificate".Bytes())
+	let badPem = """
+		apiVersion: v1
+		kind: Config
+		clusters:
+		- name: a
+		  cluster:
+		    server: https://127.0.0.1:6443
+		    certificate-authority-data: 
+		""" + notPem + "\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	match KubeConfig.ParseYaml(badPem) {
+		.Ok(_) => t.Fail("non-PEM CA should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "non-PEM CA")
+	}
+
+	// CRLF injection in bearer token
+	let badTok = "apiVersion: v1\nkind: Config\ncurrent-context: a\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: a\n  context:\n    cluster: a\n    user: u\nusers:\n- name: u\n  user:\n    token: \"abc\\r\\nX-Evil: 1\"\n"
+	match KubeConfig.ParseYaml(badTok) {
+		.Ok(_) => t.Fail("CRLF token should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "CRLF token")
+	}
+
+	// Invalid YAML
+	match KubeConfig.ParseYaml("clusters: [unterminated") {
+		.Ok(_) => t.Fail("broken yaml should fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "broken yaml")
+	}
+}
+
+@Test
+fun TestDns1123AndPathTraversalValidation(t: ^testing.Test) {
+	// Valid labels & subdomains
+	let validLabels: List[String] = ["default", "kube-system", "a", "0", "app-123"]
+	for s in validLabels {
+		match ValidateDns1123Label(s) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail("expected valid label '" + s + "': " + e.ToString())
+		}
+	}
+	// Exact length 63 passes, 64 fails
+	let len63 = "a" + "b".Repeat(61) + "c"
+	let len64 = "a" + "b".Repeat(62) + "c"
+	match ValidateDns1123Label(len63) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("len63 should pass: " + e.ToString())
+	}
+	match ValidateDns1123Label(len64) {
+		.Ok(_) => t.Fail("len64 should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidName, "len64")
+	}
+
+	// Valid subdomain
+	match ValidateDns1123Subdomain("my-pod.v1.prod-eu") {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("valid subdomain rejected: " + e.ToString())
+	}
+
+	// Adversarial labels / traversal / injection
+	let badNames: List[String] = ["", "../secrets", "default/../../secrets", "UpperCase", "-leading-dash", "trailing-dash-", "has_underscore", "has space", "has..dots", "foo\\bar", "foo?x=1", "foo#frag", "foo%2fbar", "foo\r\nbar", "foo\n", "foo\0bar"]
+	for bad in badNames {
+		match ValidateNamespace(bad) {
+			.Ok(_) => t.Fail("expected invalid namespace: " + bad)
+			.Err(e) => AssertErrKind(t, e, .InvalidName, "bad namespace")
+		}
+		match ValidateResource(bad) {
+			.Ok(_) => t.Fail("expected invalid resource: " + bad)
+			.Err(e) => AssertErrKind(t, e, .InvalidName, "bad resource")
+		}
+		match ValidateObjectName(bad) {
+			.Ok(_) => t.Fail("expected invalid object name: " + bad)
+			.Err(e) => AssertErrKind(t, e, .InvalidName, "bad object name")
+		}
+	}
+}
+
+@Test
+fun TestBuildResourceListAndWatchUrls(t: ^testing.Test) {
+	let podUrl = match BuildResourceUrl("https://127.0.0.1:6443/", "/api/v1/", "default", "pods", "web-0.v1") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("BuildResourceUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(podUrl, "https://127.0.0.1:6443/api/v1/namespaces/default/pods/web-0.v1")
+
+	let clusterUrl = match BuildResourceUrl("https://k8s.example.com", "/api/v1", "", "nodes", "node-1") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("cluster BuildResourceUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(clusterUrl, "https://k8s.example.com/api/v1/nodes/node-1")
+
+	let listUrl = match BuildListUrl("http://[::1]:8080", "/apis/apps/v1", "prod", "deployments", "app=web,env=prod") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("BuildListUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(listUrl, "http://[::1]:8080/apis/apps/v1/namespaces/prod/deployments?labelSelector=app%3Dweb%2Cenv%3Dprod")
+
+	let watchUrl = match BuildWatchUrl("https://127.0.0.1:6443", "/api/v1", "default", "pods", "42", 30, "tier=api") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("BuildWatchUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(watchUrl, "https://127.0.0.1:6443/api/v1/namespaces/default/pods?watch=true&resourceVersion=42&timeoutSeconds=30&labelSelector=tier%3Dapi")
+
+	// Traversal attempts via serverUrl or apiPath
+	match BuildResourceUrl("ftp://127.0.0.1:21", "/api/v1", "default", "pods", "a") {
+		.Ok(_) => t.Fail("ftp scheme should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "ftp scheme")
+	}
+	match BuildResourceUrl("https://user:pass@127.0.0.1:6443", "/api/v1", "default", "pods", "a") {
+		.Ok(_) => t.Fail("userinfo should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "userinfo")
+	}
+	match BuildResourceUrl("https://127.0.0.1:6443", "/api/../secrets", "default", "pods", "a") {
+		.Ok(_) => t.Fail("apiPath traversal should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidName, "apiPath traversal")
+	}
+	match BuildResourceUrl("https://127.0.0.1:6443", "/api/v1", "default", "pods", "../secret") {
+		.Ok(_) => t.Fail("name traversal should fail")
+		.Err(e) => AssertErrKind(t, e, .InvalidName, "name traversal")
+	}
+}
+
+@Test
+fun TestParseWatchNdjsonAllKindsAndCrlf(t: ^testing.Test) {
+	let raw = "{\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"10\"}}}\r\n\r\n{\"type\":\"MODIFIED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"11\"}}}\n{\"type\":\"DELETED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"12\"}}}\n{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"13\"}}}\n{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"code\":410,\"message\":\"too old resource version\"}}\n"
+	let events = match ParseWatchNdjson(raw, K8sLimits.Default()) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			t.Fail("ParseWatchNdjson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(events.Len(), 5)
+	t.Equal(events[0].kind.WireName(), "ADDED")
+	t.Equal(events[0].resourceVersion, "10")
+	t.Assert(events[0].objectJson.Contains("\"name\":\"p1\""), "objectJson keeps pod name")
+	t.Equal(events[1].kind.WireName(), "MODIFIED")
+	t.Equal(events[1].resourceVersion, "11")
+	t.Equal(events[2].kind.WireName(), "DELETED")
+	t.Equal(events[2].resourceVersion, "12")
+	t.Equal(events[3].kind.WireName(), "BOOKMARK")
+	t.Equal(events[3].resourceVersion, "13")
+	t.Equal(events[4].kind.WireName(), "ERROR")
+	t.Equal(events[4].resourceVersion, "")
+	t.Equal(LatestResourceVersion(events.AsSlice()), "13")
+}
+
+@Test
+fun TestParseWatchNdjsonAdversarialAndLimits(t: ^testing.Test) {
+	// Malformed JSON
+	match ParseWatchNdjson("{bad json}\n", K8sLimits.Default()) {
+		.Ok(_) => t.Fail("malformed JSON should fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "malformed JSON")
+	}
+
+	// Unknown event type
+	match ParseWatchNdjson("{\"type\":\"EXPLODE\",\"object\":{}}\n", K8sLimits.Default()) {
+		.Ok(_) => t.Fail("unknown watch type should fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "unknown watch type")
+	}
+
+	// Missing object field
+	match ParseWatchNdjson("{\"type\":\"ADDED\"}\n", K8sLimits.Default()) {
+		.Ok(_) => t.Fail("missing object should fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "missing object")
+	}
+
+	// Duplicate keys rejected
+	match ParseWatchNdjson("{\"type\":\"ADDED\",\"type\":\"DELETED\",\"object\":{}}\n", K8sLimits.Default()) {
+		.Ok(_) => t.Fail("duplicate keys should fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "duplicate keys")
+	}
+
+	// Line byte limit exact boundary: line == limit passes, line == limit+1 fails
+	let line = "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"7\"}}}"
+	let exact = K8sLimits{ maxWatchLineBytes: line.Len() }
+	match ParseWatchNdjson(line + "\n", exact) {
+		.Ok(xs) => t.Equal(xs.Len(), 1)
+		.Err(e) => t.Fail("exact watch line limit should pass: " + e.ToString())
+	}
+	let over = K8sLimits{ maxWatchLineBytes: line.Len() - 1 }
+	match ParseWatchNdjson(line + "\n", over) {
+		.Ok(_) => t.Fail("oversized watch line should fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "oversized watch line")
+	}
+
+	// Event count limit boundary
+	let twoLines = line + "\n" + line + "\n"
+	let oneMax = K8sLimits{ maxWatchEvents: 1 }
+	match ParseWatchNdjson(twoLines, oneMax) {
+		.Ok(_) => t.Fail("exceeding maxWatchEvents should fail")
+		.Err(e) => AssertErrKind(t, e, .LimitExceeded, "maxWatchEvents")
+	}
+}
+
+@Test
+fun TestStressParseLargeWatchNdjsonStream(t: ^testing.Test) {
+	let count: I64 = 1000
+	let sb = StringBuilder.WithCapacity(count * 120)
+	var i: I64 = 0
+	for i < count {
+		let kind = if i % 4 == 0 {
+			"ADDED"
+		} else if i % 4 == 1 {
+			"MODIFIED"
+		} else if i % 4 == 2 {
+			"DELETED"
+		} else {
+			"BOOKMARK"
+		}
+		sb.Append("{\"type\":\"")
+		sb.Append(kind)
+		sb.Append("\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-")
+		sb.Append(i.ToString())
+		sb.Append("\",\"resourceVersion\":\"")
+		sb.Append((1000 + i).ToString())
+		sb.Append("\"}}}\n")
+		i += 1
+	}
+	let raw = sb.Build()
+	t.Assert(raw.Len() > 65536, "stress payload > 64 KiB")
+	let events = match ParseWatchNdjson(raw, K8sLimits.Default()) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			t.Fail("stress ParseWatchNdjson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(events.Len(), count)
+	t.Equal(events[0].kind.WireName(), "ADDED")
+	t.Equal(events[0].resourceVersion, "1000")
+	t.Equal(events[count - 1].kind.WireName(), "BOOKMARK")
+	t.Equal(LatestResourceVersion(events.AsSlice()), (1000 + count - 1).ToString())
+}

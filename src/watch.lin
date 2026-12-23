@@ -1,0 +1,143 @@
+//! Pure Sans-IO Kubernetes Watch NDJSON event stream parser.
+
+import std.json
+import std.strings
+
+/// Event type emitted by a Kubernetes Watch stream.
+pub enum WatchEventKind {
+	Added
+	Modified
+	Deleted
+	Bookmark
+	Error
+}
+
+/// A single decoded event from a Kubernetes Watch NDJSON response.
+pub struct WatchEvent {
+	pub kind: WatchEventKind
+	pub resourceVersion: String = ""
+	pub objectJson: String
+}
+
+def WatchEventKind {
+	/// Returns the Kubernetes wire string (`ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`, `ERROR`).
+	pub fun WireName(self) -> String {
+		match self {
+			.Added => "ADDED"
+			.Modified => "MODIFIED"
+			.Deleted => "DELETED"
+			.Bookmark => "BOOKMARK"
+			.Error => "ERROR"
+		}
+	}
+}
+
+fun ParseWatchEventKind(s: String) -> ?WatchEventKind {
+	match s {
+		"ADDED" => .Some(.Added)
+		"MODIFIED" => .Some(.Modified)
+		"DELETED" => .Some(.Deleted)
+		"BOOKMARK" => .Some(.Bookmark)
+		"ERROR" => .Some(.Error)
+		_ => .None
+	}
+}
+
+@NoGC
+fun IsAsciiBlankSlice(data: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i]
+		if b != b' ' && b != b'\t' && b != b'\r' { return false }
+		i += 1
+	}
+	true
+}
+
+/// Parses a single non-empty Watch NDJSON line while enforcing `limits.maxWatchLineBytes`.
+pub fun ParseWatchLine(line: String, limits: K8sLimits) -> WatchEvent ! K8sError {
+	try limits.Validate()
+	let bs = line.Bytes()
+	if bs.Len() > limits.maxWatchLineBytes {
+		return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+	}
+	let trimmed = line.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(K8sError.New(.Parse, "watch event line is empty"))
+	}
+	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 64 }
+	let root = match json.ParseWith(trimmed, opts) {
+		.Ok(v) => v
+		.Err(e) => return .Err(K8sError.New(.Parse, "invalid watch event JSON: " + e.ToString()))
+	}
+	match root {
+		.Obj(_) => .()
+		_ => return .Err(K8sError.New(.Parse, "watch event must be a JSON object"))
+	}
+	let typeStr = match root.GetStr("type") {
+		.Some(s) => s
+		.None => return .Err(K8sError.New(.Parse, "watch event missing string 'type' field"))
+	}
+	let kind = match ParseWatchEventKind(typeStr) {
+		.Some(k) => k
+		.None => return .Err(K8sError.New(.Parse, "unknown watch event type: " + typeStr))
+	}
+	let objVal = match root.Get("object") {
+		.Some(v) => v
+		.None => return .Err(K8sError.New(.Parse, "watch event missing 'object' field"))
+	}
+	match objVal {
+		.Obj(_) => .()
+		_ => return .Err(K8sError.New(.Parse, "watch event 'object' must be a JSON object"))
+	}
+	var rv = ""
+	if let .Some(metaVal) = objVal.Get("metadata") {
+		if let .Some(rvStr) = metaVal.GetStr("resourceVersion") {
+			rv = rvStr
+		}
+	}
+	.Ok(WatchEvent{ kind: kind; resourceVersion: rv; objectJson: objVal.Stringify() })
+}
+
+/// Parses a Kubernetes Watch NDJSON stream (`\n` or `\r\n` delimited), skipping blank lines.
+/// Enforces per-line byte limits and maximum event count before decoding JSON.
+pub fun ParseWatchNdjson(raw: String, limits: K8sLimits) -> List[WatchEvent] ! K8sError {
+	try limits.Validate()
+	let bs = raw.Bytes()
+	let events: List[WatchEvent] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= bs.Len() {
+		if i == bs.Len() || bs[i] == b'\n' {
+			var end = i
+			if end > start && bs[end - 1] == b'\r' {
+				end -= 1
+			}
+			let lineBytes = bs[start..end]
+			if lineBytes.Len() > limits.maxWatchLineBytes {
+				return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+			}
+			if !IsAsciiBlankSlice(lineBytes) {
+				if events.Len() >= limits.maxWatchEvents {
+					return .Err(K8sError.New(.LimitExceeded, "watch event count exceeds maxWatchEvents"))
+				}
+				let lineStr = String.FromBytes(lineBytes)
+				let ev = try ParseWatchLine(lineStr, limits)
+				events.Push(ev)
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(events)
+}
+
+/// Returns the last non-empty `resourceVersion` in `events` for Watch stream resumption.
+pub fun LatestResourceVersion(events: Slice[WatchEvent]) -> String {
+	var i = events.Len() - 1
+	for i >= 0 {
+		if events[i].resourceVersion.Len() > 0 { return events[i].resourceVersion }
+		i -= 1
+	}
+	""
+}
