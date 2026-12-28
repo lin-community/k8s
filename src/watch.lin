@@ -63,7 +63,11 @@ pub fun ParseWatchLine(line: String, limits: K8sLimits) -> WatchEvent ! K8sError
 	if bs.Len() > limits.maxWatchLineBytes {
 		return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
 	}
-	let trimmed = line.Trim()
+	let trimmed = if bs.Len() > 0 && bs[0] > 32u8 && bs[bs.Len() - 1] > 32u8 {
+		line
+	} else {
+		line.Trim()
+	}
 	if trimmed.Len() == 0 {
 		return .Err(K8sError.New(.Parse, "watch event line is empty"))
 	}
@@ -123,8 +127,7 @@ pub fun ParseWatchNdjson(raw: String, limits: K8sLimits) -> List[WatchEvent] ! K
 				if events.Len() >= limits.maxWatchEvents {
 					return .Err(K8sError.New(.LimitExceeded, "watch event count exceeds maxWatchEvents"))
 				}
-				let lineStr = String.FromBytes(lineBytes)
-				let ev = try ParseWatchLine(lineStr, limits)
+				let ev = try ParseWatchLine(raw.Slice(start, end), limits)
 				events.Push(ev)
 			}
 			start = i + 1
