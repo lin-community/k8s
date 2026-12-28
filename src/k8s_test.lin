@@ -24,7 +24,25 @@ fun SampleKubeconfigWithCa(caPem: String) -> String {
 		  cluster:
 		    server: https://127.0.0.1:6443/
 		    certificate-authority-data: 
-		""" + caB64 + "\ncontexts:\n- name: dev-ctx\n  context:\n    cluster: dev\n    user: dev-user\n    namespace: dev\n- name: prod-ctx\n  context:\n    cluster: prod\n    user: prod-user\n    namespace: kube-system\nusers:\n- name: prod-user\n  user:\n    token: eyJhbGciOiJub25lIn0.test.sig\n"
+		""" + caB64 + """
+
+		contexts:
+		- name: dev-ctx
+		  context:
+		    cluster: dev
+		    user: dev-user
+		    namespace: dev
+		- name: prod-ctx
+		  context:
+		    cluster: prod
+		    user: prod-user
+		    namespace: kube-system
+		users:
+		- name: prod-user
+		  user:
+		    token: eyJhbGciOiJub25lIn0.test.sig
+
+		"""
 }
 
 fun AssertErrKind(t: ^testing.Test, err: K8sError, expected: K8sErrorKind, label: String) {
@@ -87,7 +105,24 @@ fun TestParseKubeconfigYamlWithCaAndContextFallback(t: ^testing.Test) {
 	t.Assert(cfg.caPem.Contains("BEGIN CERTIFICATE"), "CA PEM decoded")
 
 	// Missing current-context falls back to first context, missing namespace defaults to "default".
-	let minimal = "apiVersion: v1\nkind: Config\nclusters:\n- name: local\n  cluster:\n    server: http://127.0.0.1:8080\ncontexts:\n- name: local\n  context:\n    cluster: local\n    user: admin\nusers:\n- name: admin\n  user:\n    token: tok-123\n"
+	let minimal = """
+		apiVersion: v1
+		kind: Config
+		clusters:
+		- name: local
+		  cluster:
+		    server: http://127.0.0.1:8080
+		contexts:
+		- name: local
+		  context:
+		    cluster: local
+		    user: admin
+		users:
+		- name: admin
+		  user:
+		    token: tok-123
+
+		"""
 	let mCfg = match KubeConfig.ParseYaml(minimal) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -110,7 +145,19 @@ fun TestParseKubeconfigRejectsMalformedAndAdversarial(t: ^testing.Test) {
 	}
 
 	// Size limit boundary
-	let tiny = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: http://127.0.0.1:8080\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	let tiny = """
+		apiVersion: v1
+		kind: Config
+		clusters:
+		- name: a
+		  cluster:
+		    server: http://127.0.0.1:8080
+		contexts:
+		- name: a
+		  context:
+		    cluster: a
+
+		"""
 	let exactLim = K8sLimits{ maxConfigBytes: tiny.Len() }
 	match KubeConfig.ParseYamlWithLimits(tiny, exactLim) {
 		.Ok(_) => .()
@@ -123,14 +170,40 @@ fun TestParseKubeconfigRejectsMalformedAndAdversarial(t: ^testing.Test) {
 	}
 
 	// Invalid CA base64 (quoted so YAML parses it as string, not tag)
-	let badB64 = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: \"!!!not-base64!!!\"\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	let badB64 = """
+		apiVersion: v1
+		kind: Config
+		clusters:
+		- name: a
+		  cluster:
+		    server: https://127.0.0.1:6443
+		    certificate-authority-data: "!!!not-base64!!!"
+		contexts:
+		- name: a
+		  context:
+		    cluster: a
+
+		"""
 	match KubeConfig.ParseYaml(badB64) {
 		.Ok(_) => t.Fail("bad base64 CA should fail")
 		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "bad base64 CA")
 	}
 
 	// Non-string CA value rejected
-	let intCa = "apiVersion: v1\nkind: Config\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: 12345\ncontexts:\n- name: a\n  context:\n    cluster: a\n"
+	let intCa = """
+		apiVersion: v1
+		kind: Config
+		clusters:
+		- name: a
+		  cluster:
+		    server: https://127.0.0.1:6443
+		    certificate-authority-data: 12345
+		contexts:
+		- name: a
+		  context:
+		    cluster: a
+
+		"""
 	match KubeConfig.ParseYaml(intCa) {
 		.Ok(_) => t.Fail("non-string CA should fail")
 		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "non-string CA")
@@ -153,7 +226,25 @@ fun TestParseKubeconfigRejectsMalformedAndAdversarial(t: ^testing.Test) {
 	}
 
 	// CRLF injection in bearer token
-	let badTok = "apiVersion: v1\nkind: Config\ncurrent-context: a\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: a\n  context:\n    cluster: a\n    user: u\nusers:\n- name: u\n  user:\n    token: \"abc\\r\\nX-Evil: 1\"\n"
+	let badTok = #"""
+		apiVersion: v1
+		kind: Config
+		current-context: a
+		clusters:
+		- name: a
+		  cluster:
+		    server: https://127.0.0.1:6443
+		contexts:
+		- name: a
+		  context:
+		    cluster: a
+		    user: u
+		users:
+		- name: u
+		  user:
+		    token: "abc\r\nX-Evil: 1"
+
+		"""#
 	match KubeConfig.ParseYaml(badTok) {
 		.Ok(_) => t.Fail("CRLF token should fail")
 		.Err(e) => AssertErrKind(t, e, .InvalidConfig, "CRLF token")
@@ -195,7 +286,11 @@ fun TestDns1123AndPathTraversalValidation(t: ^testing.Test) {
 	}
 
 	// Adversarial labels / traversal / injection
-	let badNames: List[String] = ["", "../secrets", "default/../../secrets", "UpperCase", "-leading-dash", "trailing-dash-", "has_underscore", "has space", "has..dots", "foo\\bar", "foo?x=1", "foo#frag", "foo%2fbar", "foo\r\nbar", "foo\n", "foo\0bar"]
+	let badNames: List[String] = [
+		"", "../secrets", "default/../../secrets", "UpperCase", "-leading-dash", "trailing-dash-",
+		"has_underscore", "has space", "has..dots", "foo\\bar", "foo?x=1", "foo#frag", "foo%2fbar",
+		"foo\r\nbar", "foo\n", "foo\0bar",
+	]
 	for bad in badNames {
 		match ValidateNamespace(bad) {
 			.Ok(_) => t.Fail("expected invalid namespace: " + bad)
@@ -248,7 +343,10 @@ fun TestBuildResourceListAndWatchUrls(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Equal(watchUrl, "https://127.0.0.1:6443/api/v1/namespaces/default/pods?watch=true&resourceVersion=42&timeoutSeconds=30&labelSelector=tier%3Dapi")
+	t.Equal(
+		watchUrl,
+		"https://127.0.0.1:6443/api/v1/namespaces/default/pods?watch=true&resourceVersion=42&timeoutSeconds=30&labelSelector=tier%3Dapi",
+	)
 
 	// Traversal attempts via serverUrl or apiPath
 	match BuildResourceUrl("ftp://127.0.0.1:21", "/api/v1", "default", "pods", "a") {
@@ -282,7 +380,7 @@ fun TestParseWatchNdjsonAllKindsAndCrlf(t: ^testing.Test) {
 	t.Equal(events.Len(), 5)
 	t.Equal(events[0].kind.WireName(), "ADDED")
 	t.Equal(events[0].resourceVersion, "10")
-	t.Assert(events[0].objectJson.Contains("\"name\":\"p1\""), "objectJson keeps pod name")
+	t.Assert(events[0].objectJson.Contains(#""name":"p1""#), "objectJson keeps pod name")
 	t.Equal(events[1].kind.WireName(), "MODIFIED")
 	t.Equal(events[1].resourceVersion, "11")
 	t.Equal(events[2].kind.WireName(), "DELETED")
@@ -303,25 +401,25 @@ fun TestParseWatchNdjsonAdversarialAndLimits(t: ^testing.Test) {
 	}
 
 	// Unknown event type
-	match ParseWatchNdjson("{\"type\":\"EXPLODE\",\"object\":{}}\n", K8sLimits.Default()) {
+	match ParseWatchNdjson(#"{"type":"EXPLODE","object":{}}\#n"#, K8sLimits.Default()) {
 		.Ok(_) => t.Fail("unknown watch type should fail")
 		.Err(e) => AssertErrKind(t, e, .Parse, "unknown watch type")
 	}
 
 	// Missing object field
-	match ParseWatchNdjson("{\"type\":\"ADDED\"}\n", K8sLimits.Default()) {
+	match ParseWatchNdjson(#"{"type":"ADDED"}\#n"#, K8sLimits.Default()) {
 		.Ok(_) => t.Fail("missing object should fail")
 		.Err(e) => AssertErrKind(t, e, .Parse, "missing object")
 	}
 
 	// Duplicate keys rejected
-	match ParseWatchNdjson("{\"type\":\"ADDED\",\"type\":\"DELETED\",\"object\":{}}\n", K8sLimits.Default()) {
+	match ParseWatchNdjson(#"{"type":"ADDED","type":"DELETED","object":{}}\#n"#, K8sLimits.Default()) {
 		.Ok(_) => t.Fail("duplicate keys should fail")
 		.Err(e) => AssertErrKind(t, e, .Parse, "duplicate keys")
 	}
 
 	// Line byte limit exact boundary: line == limit passes, line == limit+1 fails
-	let line = "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"7\"}}}"
+	let line = #"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"7"}}}"#
 	let exact = K8sLimits{ maxWatchLineBytes: line.Len() }
 	match ParseWatchNdjson(line + "\n", exact) {
 		.Ok(xs) => t.Equal(xs.Len(), 1)
@@ -357,11 +455,11 @@ fun TestStressParseLargeWatchNdjsonStream(t: ^testing.Test) {
 		} else {
 			"BOOKMARK"
 		}
-		sb.Append("{\"type\":\"")
+		sb.Append(#"{"type":""#)
 		sb.Append(kind)
-		sb.Append("\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-")
+		sb.Append(#"","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-"#)
 		sb.Append(i.ToString())
-		sb.Append("\",\"resourceVersion\":\"")
+		sb.Append(#"","resourceVersion":""#)
 		sb.Append((1000 + i).ToString())
 		sb.Append("\"}}}\n")
 		i += 1

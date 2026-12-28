@@ -16,13 +16,13 @@ fun BuildBenchWatchNdjson100() -> String {
 		} else {
 			"BOOKMARK"
 		}
-		sb.Append("{\"type\":\"")
+		sb.Append(#"{"type":""#)
 		sb.Append(kind)
-		sb.Append("\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-")
+		sb.Append(#"","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-"#)
 		sb.Append(i.ToString())
-		sb.Append("\",\"namespace\":\"default\",\"resourceVersion\":\"")
+		sb.Append(#"","namespace":"default","resourceVersion":""#)
 		sb.Append((5000 + i).ToString())
-		sb.Append("\"},\"status\":{\"phase\":\"Running\"}}}\n")
+		sb.Append(#""},"status":{"phase":"Running"}}}\#n"#)
 		i += 1
 	}
 	sb.Build()
@@ -30,9 +30,50 @@ fun BuildBenchWatchNdjson100() -> String {
 
 @Bench
 fun BenchParseKubeconfig(b: ^testing.Bench) {
-	let samples: List[String] = ["apiVersion: v1\nkind: Config\ncurrent-context: prod\nclusters:\n- name: prod\n  cluster:\n    server: https://10.0.0.1:6443\ncontexts:\n- name: prod\n  context:\n    cluster: prod\n    user: admin\n    namespace: kube-system\nusers:\n- name: admin\n  user:\n    token: bench-token-alpha\n", "apiVersion: v1\nkind: Config\ncurrent-context: staging\nclusters:\n- name: staging\n  cluster:\n    server: https://10.0.1.2:6443\ncontexts:\n- name: staging\n  context:\n    cluster: staging\n    user: ops\n    namespace: app-staging\nusers:\n- name: ops\n  user:\n    token: bench-token-beta\n"]
+	let samples: List[String] = [
+		"""
+		apiVersion: v1
+		kind: Config
+		current-context: prod
+		clusters:
+		- name: prod
+		  cluster:
+		    server: https://10.0.0.1:6443
+		contexts:
+		- name: prod
+		  context:
+		    cluster: prod
+		    user: admin
+		    namespace: kube-system
+		users:
+		- name: admin
+		  user:
+		    token: bench-token-alpha
+
+		""",
+		"""
+		apiVersion: v1
+		kind: Config
+		current-context: staging
+		clusters:
+		- name: staging
+		  cluster:
+		    server: https://10.0.1.2:6443
+		contexts:
+		- name: staging
+		  context:
+		    cluster: staging
+		    user: ops
+		    namespace: app-staging
+		users:
+		- name: ops
+		  user:
+		    token: bench-token-beta
+
+		""",
+	]
 	let idx: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let i = idx[0]
 		idx.Set(0, i + 1)
 		let s = samples[i % samples.Len()]
@@ -40,7 +81,7 @@ fun BenchParseKubeconfig(b: ^testing.Bench) {
 			.Ok(c) => b.Keep(c.serverUrl.Len() + c.bearerToken.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
@@ -48,20 +89,22 @@ fun BenchParseWatchNdjson100(b: ^testing.Bench) {
 	let payload = BuildBenchWatchNdjson100()
 	let limits = K8sLimits.Default()
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match ParseWatchNdjson(payload, limits) {
 			.Ok(xs) => b.Keep(xs.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchBuildResourceUrl(b: ^testing.Bench) {
-	let names: List[String] = ["web-frontend-0", "api-gateway-1", "worker-batch-2", "metrics-agent-3"]
+	let names: List[String] = [
+		"web-frontend-0", "api-gateway-1", "worker-batch-2", "metrics-agent-3",
+	]
 	let namespaces: List[String] = ["default", "kube-system", "payments", "observability"]
 	let idx: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let i = idx[0]
 		idx.Set(0, i + 1)
 		let ns = namespaces[i % namespaces.Len()]
@@ -70,14 +113,16 @@ fun BenchBuildResourceUrl(b: ^testing.Bench) {
 			.Ok(u) => b.Keep(u.Len())
 			.Err(_) => b.Keep(-1)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchValidateDns1123(b: ^testing.Bench) {
-	let labels: List[String] = ["default", "kube-system", "payments-api-v2-canary", "edge-ingress-controller-01"]
+	let labels: List[String] = [
+		"default", "kube-system", "payments-api-v2-canary", "edge-ingress-controller-01",
+	]
 	let idx: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let i = idx[0]
 		idx.Set(0, i + 1)
 		let name = labels[i % labels.Len()]
@@ -85,5 +130,5 @@ fun BenchValidateDns1123(b: ^testing.Bench) {
 			.Ok(_) => b.Keep(1)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }

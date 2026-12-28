@@ -5,14 +5,17 @@ import std.net
 import std.path
 import std.strings
 import std.testing
-import std.time
 import tls
 
 fun FindSubBytes(hay: Slice[U8], needle: Slice[U8]) -> I64 {
 	let hLen = hay.Len()
 	let nLen = needle.Len()
-	if nLen == 0 { return 0 }
-	if hLen < nLen { return -1 }
+	if nLen == 0 {
+		return 0
+	}
+	if hLen < nLen {
+		return -1
+	}
 	var i: I64 = 0
 	for i <= hLen - nLen {
 		var ok = true
@@ -24,7 +27,9 @@ fun FindSubBytes(hay: Slice[U8], needle: Slice[U8]) -> I64 {
 			}
 			j += 1
 		}
-		if ok { return i }
+		if ok {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -40,9 +45,13 @@ fun ReadHttpRequest(stream: net.TcpStream) -> struct(String, String) ! String {
 			.Ok(k) => k
 			.Err(e) => return .Err(e.ToString())
 		}
-		if n == 0 { return .Err("eof before headers") }
+		if n == 0 {
+			return .Err("eof before headers")
+		}
 		headerEnd = FindSubBytes(buf.AsSlice(), delimBytes)
-		if buf.Len() > 65536 { return .Err("headers too large") }
+		if buf.Len() > 65536 {
+			return .Err("headers too large")
+		}
 	}
 	let head = String.FromBytes(buf.AsSlice()[0..headerEnd])
 	var contentLen: I64 = 0
@@ -63,13 +72,22 @@ fun ReadHttpRequest(stream: net.TcpStream) -> struct(String, String) ! String {
 			.Ok(k) => k
 			.Err(e) => return .Err(e.ToString())
 		}
-		if n == 0 { return .Err("eof before body") }
+		if n == 0 {
+			return .Err("eof before body")
+		}
 	}
 	let body = String.FromBytes(buf.AsSlice()[headerEnd + 4..total])
 	.Ok(.(head, body))
 }
 
-fun WriteHttpResponse(stream: net.TcpStream, status: I64, reason: String, contentType: String, body: String, extraHeader: String) -> Bool {
+fun WriteHttpResponse(
+	stream: net.TcpStream,
+	status: I64,
+	reason: String,
+	contentType: String,
+	body: String,
+	extraHeader: String,
+) -> Bool {
 	var s = stream
 	let sb = StringBuilder.New()
 	sb.Append("HTTP/1.1 ")
@@ -164,7 +182,14 @@ fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
 							if !req.0.Contains("Authorization: Bearer race-token") {
 								ok = false
 							}
-							if !WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"kind\":\"Pod\",\"ok\":true}", "") {
+							if !WriteHttpResponse(
+									tcp,
+									200,
+									"OK",
+									"application/json",
+									#"{"kind":"Pod","ok":true}"#,
+									"",
+								) {
 								ok = false
 							}
 						}
@@ -211,7 +236,7 @@ fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
 				let name = "pod-" + wi.ToString() + "-" + j.ToString()
 				match c.GetResource("/api/v1", "default", "pods", name) {
 					.Ok(body) => {
-						if body.Contains("\"ok\":true") {
+						if body.Contains(#""ok":true"#) {
 							successes += 1
 						}
 					}
@@ -260,45 +285,98 @@ fun TestLoopbackCrudPatchWatchAndStatusErrors(t: ^testing.Test) {
 							let body = req.1
 							let line0 = head.Split("\r\n")[0]
 							if step == 0 {
-								if !line0.StartsWith("GET /api/v1/namespaces/default/pods/web-0 ") || !head.Contains("Authorization: Bearer secret-tok") {
+								if !line0.StartsWith("GET /api/v1/namespaces/default/pods/web-0 ") ||
+										!head.Contains("Authorization: Bearer secret-tok") {
 									ok = false
 								}
-								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"metadata\":{\"name\":\"web-0\"}}", "")
+								_ = WriteHttpResponse(
+									tcp,
+									200,
+									"OK",
+									"application/json",
+									#"{"metadata":{"name":"web-0"}}"#,
+									"",
+								)
 							} else if step == 1 {
 								if !line0.StartsWith("GET /api/v1/namespaces/default/pods?labelSelector=app%3Dweb ") {
 									ok = false
 								}
-								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"items\":[]}", "")
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", #"{"items":[]}"#, "")
 							} else if step == 2 {
-								if !line0.StartsWith("POST /api/v1/namespaces/default/pods ") || !body.Contains("\"name\":\"web-1\"") {
+								if !line0.StartsWith("POST /api/v1/namespaces/default/pods ") ||
+										!body.Contains(#""name":"web-1""#) {
 									ok = false
 								}
-								_ = WriteHttpResponse(tcp, 201, "Created", "application/json", "{\"metadata\":{\"name\":\"web-1\"}}", "")
+								_ = WriteHttpResponse(
+									tcp,
+									201,
+									"Created",
+									"application/json",
+									#"{"metadata":{"name":"web-1"}}"#,
+									"",
+								)
 							} else if step == 3 {
-								if !line0.StartsWith("PATCH /api/v1/namespaces/default/pods/web-1 ") || !head.ToAsciiLower().Contains("content-type: application/merge-patch+json") || !body.Contains("replicas") {
+								if !line0.StartsWith("PATCH /api/v1/namespaces/default/pods/web-1 ") ||
+										!head.ToAsciiLower()
+										.Contains("content-type: application/merge-patch+json") ||
+										!body.Contains("replicas") {
 									ok = false
 								}
-								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"spec\":{\"replicas\":3}}", "")
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", #"{"spec":{"replicas":3}}"#, "")
 							} else if step == 4 {
 								if !line0.StartsWith("DELETE /api/v1/namespaces/default/pods/web-1 ") {
 									ok = false
 								}
-								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", "{\"status\":\"Success\"}", "")
+								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", #"{"status":"Success"}"#, "")
 							} else if step == 5 {
-								if !line0.Contains("watch=true") || !line0.Contains("resourceVersion=10") || !line0.Contains("timeoutSeconds=5") {
+								if !line0.Contains("watch=true") ||
+										!line0.Contains("resourceVersion=10") ||
+										!line0.Contains("timeoutSeconds=5") {
 									ok = false
 								}
-								let ndjson = "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"11\"}}}\n{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"12\"}}}\n"
+								let ndjson = """
+									{"type":"ADDED","object":{"metadata":{"name":"p1","resourceVersion":"11"}}}
+									{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"12"}}}
+
+									"""
 								_ = WriteHttpResponse(tcp, 200, "OK", "application/json", ndjson, "")
 							} else if step == 6 {
-								_ = WriteHttpResponse(tcp, 401, "Unauthorized", "application/json", "{\"message\":\"unauthorized\"}", "")
+								_ = WriteHttpResponse(
+									tcp,
+									401,
+									"Unauthorized",
+									"application/json",
+									#"{"message":"unauthorized"}"#,
+									"",
+								)
 							} else if step == 7 {
-								_ = WriteHttpResponse(tcp, 404, "Not Found", "application/json", "{\"message\":\"not found\"}", "")
+								_ = WriteHttpResponse(
+									tcp,
+									404,
+									"Not Found",
+									"application/json",
+									#"{"message":"not found"}"#,
+									"",
+								)
 							} else if step == 8 {
-								_ = WriteHttpResponse(tcp, 409, "Conflict", "application/json", "{\"message\":\"conflict\"}", "")
+								_ = WriteHttpResponse(
+									tcp,
+									409,
+									"Conflict",
+									"application/json",
+									#"{"message":"conflict"}"#,
+									"",
+								)
 							} else {
 								// Redirect must NOT be followed (prevent Bearer token leak).
-								_ = WriteHttpResponse(tcp, 302, "Found", "text/plain", "", "Location: http://127.0.0.1:9/leak")
+								_ = WriteHttpResponse(
+									tcp,
+									302,
+									"Found",
+									"text/plain",
+									"",
+									"Location: http://127.0.0.1:9/leak",
+								)
 							}
 						}
 						.Err(_) => {
@@ -340,11 +418,11 @@ fun TestLoopbackCrudPatchWatchAndStatusErrors(t: ^testing.Test) {
 		.Ok(s) => t.Assert(s.Contains("items"), "list pods")
 		.Err(e) => t.Fail("ListResources failed: " + e.ToString())
 	}
-	match client.CreateResource("/api/v1", "default", "pods", "{\"metadata\":{\"name\":\"web-1\"}}") {
+	match client.CreateResource("/api/v1", "default", "pods", #"{"metadata":{"name":"web-1"}}"#) {
 		.Ok(s) => t.Assert(s.Contains("web-1"), "create pod")
 		.Err(e) => t.Fail("CreateResource failed: " + e.ToString())
 	}
-	match client.PatchResource("/api/v1", "default", "pods", "web-1", "{\"spec\":{\"replicas\":3}}") {
+	match client.PatchResource("/api/v1", "default", "pods", "web-1", #"{"spec":{"replicas":3}}"#) {
 		.Ok(s) => t.Assert(s.Contains("3"), "patch pod")
 		.Err(e) => t.Fail("PatchResource failed: " + e.ToString())
 	}
@@ -437,7 +515,9 @@ fun TestLoopbackHttpsWithCustomCaAndUntrustedRejection(t: ^testing.Test) {
 							for hdrEnd < 0 {
 								match conn.Read(8192) {
 									.Ok(chunk) => {
-										if chunk.Len() == 0 { break }
+										if chunk.Len() == 0 {
+											break
+										}
 										buf.AppendAll(chunk)
 										hdrEnd = FindSubBytes(buf.AsSlice(), delim)
 									}
@@ -449,7 +529,7 @@ fun TestLoopbackHttpsWithCustomCaAndUntrustedRejection(t: ^testing.Test) {
 								if !head.Contains("Authorization: Bearer tls-tok") {
 									ok = false
 								}
-								_ = WriteHttpResponseTls(var conn, 200, "OK", "{\"secure\":true}")
+								_ = WriteHttpResponseTls(var conn, 200, "OK", #"{"secure":true}"#)
 							}
 							conn.Close()
 						}
@@ -482,7 +562,7 @@ fun TestLoopbackHttpsWithCustomCaAndUntrustedRejection(t: ^testing.Test) {
 		}
 	}
 	match trustedClient.GetResource("/api/v1", "default", "pods", "secure-pod") {
-		.Ok(body) => t.Assert(body.Contains("\"secure\":true"), "trusted HTTPS response")
+		.Ok(body) => t.Assert(body.Contains(#""secure":true"#), "trusted HTTPS response")
 		.Err(e) => t.Fail("trusted HTTPS request failed: " + e.ToString())
 	}
 	trustedClient.CloseIdleConnections()

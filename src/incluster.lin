@@ -36,7 +36,11 @@ fun FormatInClusterServerUrl(host: String, port: String) -> String ! K8sError {
 	if p.Len() == 0 {
 		return .Err(K8sError.New(.InvalidConfig, "KUBERNETES_SERVICE_PORT is missing or empty"))
 	}
-	let raw = if h.Contains(":") && !h.StartsWith("[") { "https://[" + h + "]:" + p } else { "https://" + h + ":" + p }
+	let raw = if h.Contains(":") && !h.StartsWith("[") {
+		"https://[" + h + "]:" + p
+	} else {
+		"https://" + h + ":" + p
+	}
 	ValidateServerUrl(raw)
 }
 

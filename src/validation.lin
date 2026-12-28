@@ -10,7 +10,7 @@ const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
 
 @NoGC
 fun IsLowerAlphaNum(b: U8) -> Bool {
-	b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9'
+	(b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
 }
 
 @NoGC
@@ -20,17 +20,24 @@ fun IsDnsLabelChar(b: U8) -> Bool {
 
 @NoGC
 fun IsQueryUnreserved(b: U8) -> Bool {
-	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'.' || b == b'_' || b == b'~'
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'.' || b == b'_' || b == b'~'
 }
 
 @NoGC
 fun IsValidDns1123LabelBytes(data: Slice[U8]) -> Bool {
 	let n = data.Len()
-	if n == 0 || n > MAX_DNS1123_LABEL_LEN { return false }
-	if !IsLowerAlphaNum(data[0]) || !IsLowerAlphaNum(data[n - 1]) { return false }
+	if n == 0 || n > MAX_DNS1123_LABEL_LEN {
+		return false
+	}
+	if !IsLowerAlphaNum(data[0]) || !IsLowerAlphaNum(data[n - 1]) {
+		return false
+	}
 	var i: I64 = 1
 	for i < n - 1 {
-		if !IsDnsLabelChar(data[i]) { return false }
+		if !IsDnsLabelChar(data[i]) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -39,12 +46,16 @@ fun IsValidDns1123LabelBytes(data: Slice[U8]) -> Bool {
 @NoGC
 fun IsValidDns1123SubdomainBytes(data: Slice[U8]) -> Bool {
 	let n = data.Len()
-	if n == 0 || n > MAX_DNS1123_SUBDOMAIN_LEN { return false }
+	if n == 0 || n > MAX_DNS1123_SUBDOMAIN_LEN {
+		return false
+	}
 	var start: I64 = 0
 	var i: I64 = 0
 	for i <= n {
 		if i == n || data[i] == b'.' {
-			if !IsValidDns1123LabelBytes(data[start..i]) { return false }
+			if !IsValidDns1123LabelBytes(data[start..i]) {
+				return false
+			}
 			start = i + 1
 		}
 		i += 1
@@ -232,7 +243,11 @@ pub fun ValidateServerUrl(raw: String) -> String ! K8sError {
 			}
 			i += 1
 		}
-		let host = if colonIdx >= 0 { auth[0..colonIdx] } else { auth }
+		let host = if colonIdx >= 0 {
+			auth[0..colonIdx]
+		} else {
+			auth
+		}
 		if host.Len() == 0 {
 			return .Err(K8sError.New(.InvalidConfig, "serverUrl is missing host"))
 		}
@@ -287,7 +302,7 @@ pub fun PercentEncodeQueryValue(s: String) -> String {
 		if IsQueryUnreserved(b) {
 			sb.AppendByte(b)
 		} else {
-			let hi = (b >> 4 & 0x0Fu8) as I64
+			let hi = ((b >> 4) & 0x0Fu8) as I64
 			let lo = (b & 0x0Fu8) as I64
 			sb.AppendByte(b'%')
 			sb.AppendByte(HEX_UPPER[hi])
@@ -300,7 +315,13 @@ pub fun PercentEncodeQueryValue(s: String) -> String {
 
 /// Builds a strictly validated Kubernetes API resource URL.
 /// Pass empty `namespace` for cluster-scoped resources and empty `name` for collection endpoints.
-pub fun BuildResourceUrl(serverUrl: String, apiPath: String, namespace: String, resource: String, name: String) -> String ! K8sError {
+pub fun BuildResourceUrl(
+	serverUrl: String,
+	apiPath: String,
+	namespace: String,
+	resource: String,
+	name: String,
+) -> String ! K8sError {
 	let base = try ValidateServerUrl(serverUrl)
 	let normApi = try ValidateApiPath(apiPath)
 	try ValidateResource(resource)
@@ -336,18 +357,34 @@ pub fun BuildResourceUrl(serverUrl: String, apiPath: String, namespace: String, 
 }
 
 /// Builds a validated Kubernetes List URL with optional `labelSelector`.
-pub fun BuildListUrl(serverUrl: String, apiPath: String, namespace: String, resource: String, labelSelector: String) -> String ! K8sError {
+pub fun BuildListUrl(
+	serverUrl: String,
+	apiPath: String,
+	namespace: String,
+	resource: String,
+	labelSelector: String,
+) -> String ! K8sError {
 	if labelSelector.Len() > MAX_QUERY_LEN {
 		return .Err(K8sError.New(.LimitExceeded, "labelSelector exceeds maximum allowed length"))
 	}
 	let base = try BuildResourceUrl(serverUrl, apiPath, namespace, resource, "")
-	if labelSelector.Len() == 0 { return .Ok(base) }
+	if labelSelector.Len() == 0 {
+		return .Ok(base)
+	}
 	let encoded = PercentEncodeQueryValue(labelSelector)
 	.Ok(base + "?labelSelector=" + encoded)
 }
 
 /// Builds a validated Kubernetes Watch URL with optional `resourceVersion`, `timeoutSeconds`, and `labelSelector`.
-pub fun BuildWatchUrl(serverUrl: String, apiPath: String, namespace: String, resource: String, resourceVersion: String, timeoutSeconds: I64, labelSelector: String) -> String ! K8sError {
+pub fun BuildWatchUrl(
+	serverUrl: String,
+	apiPath: String,
+	namespace: String,
+	resource: String,
+	resourceVersion: String,
+	timeoutSeconds: I64,
+	labelSelector: String,
+) -> String ! K8sError {
 	if resourceVersion.Len() > MAX_QUERY_LEN || labelSelector.Len() > MAX_QUERY_LEN {
 		return .Err(K8sError.New(.LimitExceeded, "watch query parameter exceeds maximum allowed length"))
 	}

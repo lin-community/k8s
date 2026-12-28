@@ -98,7 +98,7 @@ BenchValidateDns1123                 430.8 ns     21.1%     446.7 ns            
 - 采用通用 JSON 资源接口，不提供强类型 Kubernetes 资源结构体与 CRD 代码生成器。
 - 当前支持 Bearer Token 认证与自定义根 CA PEM 校验；暂不支持客户端证书 mTLS 自动续期与 exec 凭据插件。
 - `WatchResources` 按预算上限缓冲响应体后解析 NDJSON 事件；无限期长连接流式回调留待后续版本。
-- HTTPS 传输依赖纯 Lin `tls` `0.2.1` 与 `grove.http` `0.3.2`（TLS 1.3）。
+- HTTPS 传输依赖纯 Lin `tls >=0.5.0` 与 `grove >=0.7.0`（`features = ["http"]`）（TLS 1.3）。
 
 ## 许可证
 

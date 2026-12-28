@@ -48,7 +48,9 @@ fun IsAsciiBlankSlice(data: Slice[U8]) -> Bool {
 	var i: I64 = 0
 	for i < data.Len() {
 		let b = data[i]
-		if b != b' ' && b != b'\t' && b != b'\r' { return false }
+		if b != b' ' && b != b'\t' && b != b'\r' {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -65,7 +67,7 @@ pub fun ParseWatchLine(line: String, limits: K8sLimits) -> WatchEvent ! K8sError
 	if trimmed.Len() == 0 {
 		return .Err(K8sError.New(.Parse, "watch event line is empty"))
 	}
-	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 64 }
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }
 	let root = match json.ParseWith(trimmed, opts) {
 		.Ok(v) => v
 		.Err(e) => return .Err(K8sError.New(.Parse, "invalid watch event JSON: " + e.ToString()))
@@ -136,7 +138,9 @@ pub fun ParseWatchNdjson(raw: String, limits: K8sLimits) -> List[WatchEvent] ! K
 pub fun LatestResourceVersion(events: Slice[WatchEvent]) -> String {
 	var i = events.Len() - 1
 	for i >= 0 {
-		if events[i].resourceVersion.Len() > 0 { return events[i].resourceVersion }
+		if events[i].resourceVersion.Len() > 0 {
+			return events[i].resourceVersion
+		}
 		i -= 1
 	}
 	""

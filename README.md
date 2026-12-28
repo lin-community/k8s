@@ -98,7 +98,7 @@ BenchValidateDns1123                 430.8 ns     21.1%     446.7 ns            
 - Provides a generic JSON resource interface rather than typed Kubernetes resource structs or CRD code generation.
 - Supports Bearer token authentication and custom root CA PEM verification; does not include client-certificate mTLS rotation or exec credential plugins.
 - `WatchResources` buffers the bounded response body and parses NDJSON events; unbounded long-lived streaming callbacks are deferred to a future release.
-- Relies on pure-Lin `tls` `0.2.1` and `grove.http` `0.3.2` for HTTPS transport (TLS 1.3).
+- Relies on pure-Lin `tls >=0.5.0` and `grove >=0.7.0` (`features = ["http"]`) for HTTPS transport (TLS 1.3).
 
 ## License
 
