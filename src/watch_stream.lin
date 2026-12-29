@@ -1,0 +1,136 @@
+//! Incremental streaming Kubernetes Watch NDJSON parser (`WatchStream`) with bounded line buffer
+//! and automatic `resourceVersion` tracking for stream resumption.
+
+/// Incremental NDJSON line-by-line Watch event stream processor.
+pub struct WatchStream {
+	limits: K8sLimits
+	pending: List[U8]
+	lastResourceVersion: String
+	eventsDelivered: I64
+	stopped: Bool
+}
+
+def WatchStream {
+	/// Creates a new `WatchStream` enforcing `limits` and starting from `initialResourceVersion`.
+	pub fun New(limits: K8sLimits, initialResourceVersion: String) -> WatchStream ! K8sError {
+		try limits.Validate()
+		.Ok(WatchStream{
+			limits: limits
+			pending: List[U8].WithCapacity(256)
+			lastResourceVersion: initialResourceVersion
+			eventsDelivered: 0
+			stopped: false
+		})
+	}
+
+	/// Returns the most recent non-empty `resourceVersion` observed on the stream (for Watch resume).
+	pub fun LastResourceVersion(self) -> String {
+		self.lastResourceVersion
+	}
+
+	/// Returns the total number of Watch events delivered to callbacks so far.
+	pub fun EventsDelivered(self) -> I64 {
+		self.eventsDelivered
+	}
+
+	/// Returns `true` if a callback requested early termination by returning `false`.
+	pub fun IsStopped(self) -> Bool {
+		self.stopped
+	}
+
+	fun EmitLine(var self, lineBytes: Slice[U8], onEvent: (WatchEvent) -> Bool ! K8sError) -> Bool ! K8sError {
+		var end = lineBytes.Len()
+		if end > 0 && lineBytes[end - 1] == b'\r' {
+			end -= 1
+		}
+		if end > self.limits.maxWatchLineBytes {
+			return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+		}
+		if end == 0 || IsAsciiBlankSlice(lineBytes[0..end]) {
+			return .Ok(false)
+		}
+		if self.eventsDelivered >= self.limits.maxWatchEvents {
+			return .Err(K8sError.New(.LimitExceeded, "watch event count exceeds maxWatchEvents"))
+		}
+		let lineStr = String.FromBytes(lineBytes[0..end])
+		let ev = try ParseWatchLine(lineStr, self.limits)
+		if ev.resourceVersion.Len() > 0 {
+			self.lastResourceVersion = ev.resourceVersion
+		}
+		self.eventsDelivered += 1
+		let keepGoing = try onEvent(ev)
+		if !keepGoing {
+			self.stopped = true
+		}
+		.Ok(true)
+	}
+
+	/// Feeds an arbitrary chunk of NDJSON bytes into the stream, invoking `onEvent` for each complete line.
+	/// Returns the number of events delivered during this call.
+	pub fun Feed(var self, chunk: String, onEvent: (WatchEvent) -> Bool ! K8sError) -> I64 ! K8sError {
+		if self.stopped || chunk.Len() == 0 {
+			return .Ok(0)
+		}
+		let bs = chunk.Bytes()
+		let n = bs.Len()
+		var delivered: I64 = 0
+		var pos: I64 = 0
+
+		for pos < n && !self.stopped {
+			var nlIdx: I64 = -1
+			var scan = pos
+			for scan < n {
+				if bs[scan] == b'\n' {
+					nlIdx = scan
+					break
+				}
+				scan += 1
+			}
+
+			if nlIdx < 0 {
+				// No newline in remainder of chunk: append to bounded pending line buffer.
+				let rem = n - pos
+				// Allow 1 extra byte for trailing '\r' before checking maxWatchLineBytes.
+				if self.limits.maxWatchLineBytes + 1 - self.pending.Len() < rem {
+					return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+				}
+				self.pending.AppendSlice(bs[pos..n])
+				pos = n
+			} else {
+				let segLen = nlIdx - pos
+				if self.pending.Len() > 0 {
+					if self.limits.maxWatchLineBytes + 1 - self.pending.Len() < segLen {
+						return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+					}
+					if segLen > 0 {
+						self.pending.AppendSlice(bs[pos..nlIdx])
+					}
+					let emitted = try self.EmitLine(self.pending.AsSlice(), onEvent)
+					self.pending.Clear()
+					if emitted {
+						delivered += 1
+					}
+				} else {
+					let emitted = try self.EmitLine(bs[pos..nlIdx], onEvent)
+					if emitted {
+						delivered += 1
+					}
+				}
+				pos = nlIdx + 1
+			}
+		}
+
+		.Ok(delivered)
+	}
+
+	/// Flushes any trailing unterminated NDJSON line at EOF, invoking `onEvent` if non-blank.
+	pub fun Finish(var self, onEvent: (WatchEvent) -> Bool ! K8sError) -> I64 ! K8sError {
+		if self.stopped || self.pending.Len() == 0 {
+			self.pending.Clear()
+			return .Ok(0)
+		}
+		let emitted = try self.EmitLine(self.pending.AsSlice(), onEvent)
+		self.pending.Clear()
+		.Ok(if emitted { 1 } else { 0 })
+	}
+}

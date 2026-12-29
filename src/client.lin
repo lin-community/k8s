@@ -65,13 +65,25 @@ fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
 def K8sClient {
 	/// Constructs a validated `K8sClient` from `cfg`.
 	/// Redirect following is disabled so bearer tokens are never forwarded across hosts.
+	/// Fails closed with `K8sErrorKind.Unsupported` when client-certificate mTLS credentials are configured,
+	/// refusing to silently ignore or downgrade client certificates until `lin-community/tls` adds TLS 1.3 mTLS.
 	pub fun New(cfg: KubeConfig) -> K8sClient ! K8sError {
 		try cfg.Validate()
+		if cfg.HasClientCert() {
+			return .Err(K8sError.New(
+				.Unsupported,
+				"client-certificate mTLS is not yet supported by lin-community/tls; refusing to silently ignore client credentials",
+			))
+		}
 		let serverUrl = try ValidateServerUrl(cfg.serverUrl)
 		let normalized = KubeConfig{
 			serverUrl: serverUrl
 			bearerToken: cfg.bearerToken
 			caPem: cfg.caPem
+			clientCertPem: cfg.clientCertPem
+			clientKeyPem: cfg.clientKeyPem
+			clientCertPath: cfg.clientCertPath
+			clientKeyPath: cfg.clientKeyPath
 			defaultNamespace: cfg.defaultNamespace
 			limits: cfg.limits
 		}
@@ -226,6 +238,38 @@ def K8sClient {
 		}
 		let body = try MapStatusResponse(resp)
 		ParseWatchNdjson(body, self.config.limits)
+	}
+
+	/// Requests a bounded Watch stream (`?watch=true`), delivers parsed NDJSON events incrementally
+	/// to `onEvent` via `WatchStream`, and returns the latest `resourceVersion` for stream resumption.
+	pub fun WatchStreamResources(
+		self,
+		apiPath: String,
+		namespace: String,
+		resource: String,
+		resourceVersion: String,
+		timeoutSeconds: I64,
+		labelSelector: String,
+		onEvent: (WatchEvent) -> Bool ! K8sError,
+	) -> String ! K8sError {
+		let fullUrl = try BuildWatchUrl(
+			self.config.serverUrl,
+			apiPath,
+			namespace,
+			resource,
+			resourceVersion,
+			timeoutSeconds,
+			labelSelector,
+		)
+		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		let body = try MapStatusResponse(resp)
+		var stream = try WatchStream.New(self.config.limits, resourceVersion)
+		_ = try stream.Feed(body, onEvent)
+		_ = try stream.Finish(onEvent)
+		.Ok(stream.LastResourceVersion())
 	}
 
 	/// Closes idle pooled keep-alive connections held by the underlying HTTP client.

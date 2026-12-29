@@ -91,4 +91,41 @@ def KubeConfig {
 		try cfg.Validate()
 		.Ok(cfg)
 	}
+
+	/// Loads a kubeconfig YAML file from disk and resolves any relative `client-certificate` / `client-key` paths.
+	pub fun ParseFile(filePath: String) -> KubeConfig ! K8sError {
+		let limits = K8sLimits.Default()
+		let raw = try ReadBoundedFileText(filePath, limits.maxConfigBytes, "kubeconfig")
+		let parsed = try KubeConfig.ParseYamlWithLimits(raw, limits)
+		let baseDir = path.Path.New(filePath).Dir().AsString()
+		parsed.ResolveClientCertFiles(baseDir)
+	}
+
+	/// Loads PEM contents from `clientCertPath` / `clientKeyPath` (relative to `baseDir` if not absolute)
+	/// and validates both PEM payloads strictly against `limits.maxConfigBytes`.
+	pub fun ResolveClientCertFiles(self, baseDir: String) -> KubeConfig ! K8sError {
+		var out = self
+		if out.clientCertPem.Len() == 0 && out.clientCertPath.Len() > 0 {
+			let resolved = if out.clientCertPath.StartsWith("/") {
+				out.clientCertPath
+			} else if baseDir.Len() > 0 && baseDir != "." {
+				path.Path.New(baseDir).Join(out.clientCertPath).AsString()
+			} else {
+				out.clientCertPath
+			}
+			out.clientCertPem = try ReadBoundedFileText(resolved, out.limits.maxConfigBytes, "client-certificate")
+		}
+		if out.clientKeyPem.Len() == 0 && out.clientKeyPath.Len() > 0 {
+			let resolved = if out.clientKeyPath.StartsWith("/") {
+				out.clientKeyPath
+			} else if baseDir.Len() > 0 && baseDir != "." {
+				path.Path.New(baseDir).Join(out.clientKeyPath).AsString()
+			} else {
+				out.clientKeyPath
+			}
+			out.clientKeyPem = try ReadBoundedFileText(resolved, out.limits.maxConfigBytes, "client-key")
+		}
+		try out.Validate()
+		.Ok(out)
+	}
 }

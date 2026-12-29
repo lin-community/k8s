@@ -12,6 +12,7 @@ pub enum K8sErrorKind {
 	LimitExceeded
 	Timeout
 	Io
+	Unsupported
 }
 
 /// Structured error returned by all `k8s` operations.
@@ -45,6 +46,7 @@ def K8sError {
 			.LimitExceeded => "LimitExceeded"
 			.Timeout => "Timeout"
 			.Io => "Io"
+			.Unsupported => "Unsupported"
 		}
 	}
 }

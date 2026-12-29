@@ -1,0 +1,406 @@
+//! Thread-safe in-memory Kubernetes `Informer` cache supporting `List` + `Watch` sync,
+//! `OnAdd` / `OnUpdate` / `OnDelete` event callbacks, and bounded item capacity.
+
+import std.json
+import std.sync
+
+/// Default maximum number of cached Kubernetes objects held in an `Informer`.
+pub const DEFAULT_INFORMER_MAX_ITEMS: I64 = 10000
+
+/// Cache transition event emitted by an `Informer`.
+pub enum InformerEventKind {
+	Added
+	Updated
+	Deleted
+}
+
+/// Event delivered to `Informer` callbacks (`OnAdd`, `OnUpdate`, `OnDelete`).
+pub struct InformerEvent {
+	pub kind: InformerEventKind
+	pub key: String
+	pub namespace: String
+	pub name: String
+	pub resourceVersion: String = ""
+	pub objectJson: String
+	pub previousJson: String = ""
+}
+
+/// Configuration for an in-memory `Informer` cache.
+pub struct InformerConfig {
+	pub maxItems: I64 = DEFAULT_INFORMER_MAX_ITEMS
+	pub limits: K8sLimits = K8sLimits{}
+}
+
+def InformerConfig {
+	/// Returns default informer configuration (10,000 item cap + default `K8sLimits`).
+	pub fun Default() -> InformerConfig {
+		InformerConfig{}
+	}
+
+	/// Validates that `maxItems > 0` and `limits` are valid.
+	pub fun Validate(self) -> Unit ! K8sError {
+		if self.maxItems <= 0 {
+			return .Err(K8sError.New(.InvalidConfig, "informer maxItems must be > 0"))
+		}
+		self.limits.Validate()
+	}
+}
+
+struct CachedItem {
+	key: String
+	namespace: String
+	name: String
+	resourceVersion: String
+	objectJson: String
+}
+
+struct InformerState {
+	items: Map[String, CachedItem]
+	resourceVersion: String
+	onAdd: ?((InformerEvent) -> Unit)
+	onUpdate: ?((InformerEvent) -> Unit)
+	onDelete: ?((InformerEvent) -> Unit)
+}
+
+fun MakeCacheKey(namespace: String, name: String) -> String {
+	if namespace.Len() > 0 {
+		return namespace + "/" + name
+	}
+	name
+}
+
+fun ExtractObjectIdentity(obj: json.Value) -> struct(String, String, String) ! K8sError {
+	let meta = match obj.Get("metadata") {
+		.Some(v) => v
+		.None => return .Err(K8sError.New(.Parse, "informer object missing 'metadata'"))
+	}
+	let name = match meta.GetStr("name") {
+		.Some(s) => s
+		.None => return .Err(K8sError.New(.Parse, "informer object metadata missing 'name'"))
+	}
+	if name.Len() == 0 {
+		return .Err(K8sError.New(.Parse, "informer object metadata.name is empty"))
+	}
+	let ns = meta.GetStr("namespace") ?? ""
+	let rv = meta.GetStr("resourceVersion") ?? ""
+	.Ok(.(ns, name, rv))
+}
+
+/// Thread-safe in-memory Kubernetes resource cache synchronized via `List` and `Watch` streams.
+pub struct Informer {
+	config: InformerConfig
+	state: sync.RwLock[InformerState]
+}
+
+def Informer {
+	/// Creates a new bounded, thread-safe `Informer`.
+	pub fun New(cfg: InformerConfig) -> Informer ! K8sError {
+		try cfg.Validate()
+		let init = InformerState{
+			items: [:]
+			resourceVersion: ""
+			onAdd: .None
+			onUpdate: .None
+			onDelete: .None
+		}
+		.Ok(Informer{ config: cfg; state: sync.RwLock[InformerState].New(init) })
+	}
+
+	/// Registers the `OnAdd` callback invoked when a new object enters the cache.
+	pub fun OnAdd(self, cb: (InformerEvent) -> Unit) {
+		var guard = self.state.Write()
+		let st = guard.Get()
+		st.onAdd = .Some(cb)
+		guard.Unlock()
+	}
+
+	/// Registers the `OnUpdate` callback invoked when a cached object is modified.
+	pub fun OnUpdate(self, cb: (InformerEvent) -> Unit) {
+		var guard = self.state.Write()
+		let st = guard.Get()
+		st.onUpdate = .Some(cb)
+		guard.Unlock()
+	}
+
+	/// Registers the `OnDelete` callback invoked when an object is removed from the cache.
+	pub fun OnDelete(self, cb: (InformerEvent) -> Unit) {
+		var guard = self.state.Write()
+		let st = guard.Get()
+		st.onDelete = .Some(cb)
+		guard.Unlock()
+	}
+
+	/// Returns the cached raw JSON object for `(namespace, name)`, or `.None` if absent.
+	pub fun Get(self, namespace: String, name: String) -> ?String {
+		let key = MakeCacheKey(namespace, name)
+		var guard = self.state.Read()
+		let found: ?String = match guard.Get().items.Get(key) {
+			.Some(it) => .Some(it.objectJson)
+			.None => .None
+		}
+		guard.Unlock()
+		found
+	}
+
+	/// Returns a snapshot list of all cached raw JSON objects.
+	pub fun List(self) -> List[String] {
+		var guard = self.state.Read()
+		let itemsMap = guard.Get().items
+		let out = List[String].WithCapacity(itemsMap.Len())
+		for _, v in itemsMap {
+			out.Push(v.objectJson)
+		}
+		guard.Unlock()
+		out
+	}
+
+	/// Returns the number of objects currently cached.
+	pub fun Len(self) -> I64 {
+		var guard = self.state.Read()
+		let n = guard.Get().items.Len()
+		guard.Unlock()
+		n
+	}
+
+	/// Returns the latest synchronized `resourceVersion`.
+	pub fun ResourceVersion(self) -> String {
+		var guard = self.state.Read()
+		let rv = guard.Get().resourceVersion
+		guard.Unlock()
+		rv
+	}
+
+	/// Reconciles the cache against a Kubernetes `*List` JSON response, emitting `OnAdd`, `OnUpdate`,
+	/// and `OnDelete` callbacks outside the lock, and returns the number of items now cached.
+	pub fun SyncListJson(self, listJson: String) -> I64 ! K8sError {
+		if listJson.Len() > self.config.limits.maxResponseBytes {
+			return .Err(K8sError.New(.LimitExceeded, "list response exceeds maxResponseBytes"))
+		}
+		let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }
+		let root = match json.ParseWith(listJson, opts) {
+			.Ok(v) => v
+			.Err(e) => return .Err(K8sError.New(.Parse, "invalid list JSON: " + e.ToString()))
+		}
+		let listRv = match root.Get("metadata") {
+			.Some(m) => m.GetStr("resourceVersion") ?? ""
+			.None => ""
+		}
+		let arr = match root.GetArr("items") {
+			.Some(xs) => xs
+			.None => return .Err(K8sError.New(.Parse, "list JSON missing 'items' array"))
+		}
+		if arr.Len() > self.config.maxItems {
+			return .Err(K8sError.New(.LimitExceeded, "informer list item count exceeds maxItems"))
+		}
+
+		let nextItems: Map[String, CachedItem] = Map[String, CachedItem].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			let obj = arr[i]
+			let id = try ExtractObjectIdentity(obj)
+			let key = MakeCacheKey(id.0, id.1)
+			nextItems.Set(key, CachedItem{
+				key: key
+				namespace: id.0
+				name: id.1
+				resourceVersion: id.2
+				objectJson: obj.Stringify()
+			})
+			i += 1
+		}
+
+		let events: List[InformerEvent] = []
+		var cbAdd: ?((InformerEvent) -> Unit) = .None
+		var cbUpdate: ?((InformerEvent) -> Unit) = .None
+		var cbDelete: ?((InformerEvent) -> Unit) = .None
+
+		var guard = self.state.Write()
+		let st = guard.Get()
+		cbAdd = st.onAdd
+		cbUpdate = st.onUpdate
+		cbDelete = st.onDelete
+
+		for k, nextIt in nextItems {
+			match st.items.Get(k) {
+				.Some(prevIt) => {
+					if prevIt.objectJson != nextIt.objectJson {
+						events.Push(InformerEvent{
+							kind: .Updated
+							key: k
+							namespace: nextIt.namespace
+							name: nextIt.name
+							resourceVersion: nextIt.resourceVersion
+							objectJson: nextIt.objectJson
+							previousJson: prevIt.objectJson
+						})
+					}
+				}
+				.None => {
+					events.Push(InformerEvent{
+						kind: .Added
+						key: k
+						namespace: nextIt.namespace
+						name: nextIt.name
+						resourceVersion: nextIt.resourceVersion
+						objectJson: nextIt.objectJson
+					})
+				}
+			}
+		}
+		for k, prevIt in st.items {
+			if !nextItems.Has(k) {
+				events.Push(InformerEvent{
+					kind: .Deleted
+					key: k
+					namespace: prevIt.namespace
+					name: prevIt.name
+					resourceVersion: prevIt.resourceVersion
+					objectJson: prevIt.objectJson
+					previousJson: prevIt.objectJson
+				})
+			}
+		}
+		st.items = nextItems
+		if listRv.Len() > 0 {
+			st.resourceVersion = listRv
+		}
+		let count = st.items.Len()
+		guard.Unlock()
+
+		// Invoke callbacks outside the write lock so callbacks can safely query the Informer.
+		for ev in events {
+			match ev.kind {
+				.Added => if let .Some(fn) = cbAdd {
+					fn(ev)
+				}
+				.Updated => if let .Some(fn) = cbUpdate {
+					fn(ev)
+				}
+				.Deleted => if let .Some(fn) = cbDelete {
+					fn(ev)
+				}
+			}
+		}
+		.Ok(count)
+	}
+
+	/// Applies a single `WatchEvent` to the cache, invoking the matching callback outside the lock.
+	pub fun ApplyWatchEvent(self, ev: WatchEvent) -> Unit ! K8sError {
+		match ev.kind {
+			.Bookmark => {
+				if ev.resourceVersion.Len() > 0 {
+					var guard = self.state.Write()
+					guard.Get().resourceVersion = ev.resourceVersion
+					guard.Unlock()
+				}
+				return .Ok(.())
+			}
+			.Error => {
+				return .Err(K8sError.New(.Http, "watch stream error event: " + ev.objectJson))
+			}
+			_ => {}
+		}
+
+		let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }
+		let obj = match json.ParseWith(ev.objectJson, opts) {
+			.Ok(v) => v
+			.Err(e) => return .Err(K8sError.New(.Parse, "invalid watch object JSON: " + e.ToString()))
+		}
+		let id = try ExtractObjectIdentity(obj)
+		let key = MakeCacheKey(id.0, id.1)
+		let rv = if ev.resourceVersion.Len() > 0 {
+			ev.resourceVersion
+		} else {
+			id.2
+		}
+
+		var emit: ?InformerEvent = .None
+		var cbAdd: ?((InformerEvent) -> Unit) = .None
+		var cbUpdate: ?((InformerEvent) -> Unit) = .None
+		var cbDelete: ?((InformerEvent) -> Unit) = .None
+
+		var guard = self.state.Write()
+		let st = guard.Get()
+		cbAdd = st.onAdd
+		cbUpdate = st.onUpdate
+		cbDelete = st.onDelete
+
+		match ev.kind {
+			.Added | .Modified => {
+				let existed = st.items.Get(key)
+				if existed.IsNone() && st.items.Len() >= self.config.maxItems {
+					guard.Unlock()
+					return .Err(K8sError.New(.LimitExceeded, "informer cache reached maxItems cap"))
+				}
+				let item = CachedItem{
+					key: key
+					namespace: id.0
+					name: id.1
+					resourceVersion: rv
+					objectJson: ev.objectJson
+				}
+				st.items.Set(key, item)
+				if rv.Len() > 0 {
+					st.resourceVersion = rv
+				}
+				match existed {
+					.Some(prev) => {
+						emit = .Some(InformerEvent{
+							kind: .Updated
+							key: key
+							namespace: id.0
+							name: id.1
+							resourceVersion: rv
+							objectJson: ev.objectJson
+							previousJson: prev.objectJson
+						})
+					}
+					.None => {
+						emit = .Some(InformerEvent{
+							kind: .Added
+							key: key
+							namespace: id.0
+							name: id.1
+							resourceVersion: rv
+							objectJson: ev.objectJson
+						})
+					}
+				}
+			}
+			.Deleted => {
+				if let .Some(prev) = st.items.Get(key) {
+					_ = st.items.Delete(key)
+					emit = .Some(InformerEvent{
+						kind: .Deleted
+						key: key
+						namespace: id.0
+						name: id.1
+						resourceVersion: rv
+						objectJson: ev.objectJson
+						previousJson: prev.objectJson
+					})
+				}
+				if rv.Len() > 0 {
+					st.resourceVersion = rv
+				}
+			}
+			_ => {}
+		}
+		guard.Unlock()
+
+		if let .Some(ie) = emit {
+			match ie.kind {
+				.Added => if let .Some(fn) = cbAdd {
+					fn(ie)
+				}
+				.Updated => if let .Some(fn) = cbUpdate {
+					fn(ie)
+				}
+				.Deleted => if let .Some(fn) = cbDelete {
+					fn(ie)
+				}
+			}
+		}
+		.Ok(.())
+	}
+}

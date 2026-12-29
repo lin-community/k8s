@@ -1,0 +1,545 @@
+//! Typed Kubernetes core resource models (`ObjectMeta`, `Pod`, `Deployment`, `Service`, `ConfigMap`, `Secret`)
+//! with strict JSON parsing and serialization.
+
+import std.encoding
+import std.json
+
+fun ParseJsonObject(raw: String, kindName: String) -> json.Value ! K8sError {
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }
+	let root = match json.ParseWith(raw, opts) {
+		.Ok(v) => v
+		.Err(e) => return .Err(K8sError.New(.Parse, "invalid " + kindName + " JSON: " + e.ToString()))
+	}
+	match root {
+		.Obj(_) => .Ok(root)
+		_ => .Err(K8sError.New(.Parse, kindName + " JSON root must be an object"))
+	}
+}
+
+fun ParseStringMap(parent: json.Value, field: String) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	if let .Some(m) = parent.GetObj(field) {
+		for k, v in m {
+			if let .Some(s) = v.AsStr() {
+				out.Set(k, s)
+			}
+		}
+	}
+	out
+}
+
+fun StringMapToJson(m: Map[String, String]) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	for k, v in m {
+		obj.Set(k, .Str(v))
+	}
+	.Obj(obj)
+}
+
+/// Standard Kubernetes `metadata` block shared across core resources.
+pub struct ObjectMeta {
+	pub name: String = ""
+	pub namespace: String = ""
+	pub uid: String = ""
+	pub resourceVersion: String = ""
+	pub generation: I64 = 0
+	pub creationTimestamp: String = ""
+	pub labels: Map[String, String] = [:]
+	pub annotations: Map[String, String] = [:]
+}
+
+def ObjectMeta {
+	/// Decodes `ObjectMeta` from a JSON object value.
+	pub fun FromJson(val: json.Value) -> ObjectMeta ! K8sError {
+		match val {
+			.Obj(_) => .()
+			_ => return .Err(K8sError.New(.Parse, "ObjectMeta must be a JSON object"))
+		}
+		.Ok(ObjectMeta{
+			name: val.GetStr("name") ?? ""
+			namespace: val.GetStr("namespace") ?? ""
+			uid: val.GetStr("uid") ?? ""
+			resourceVersion: val.GetStr("resourceVersion") ?? ""
+			generation: val.GetInt("generation") ?? 0
+			creationTimestamp: val.GetStr("creationTimestamp") ?? ""
+			labels: ParseStringMap(val, "labels")
+			annotations: ParseStringMap(val, "annotations")
+		})
+	}
+
+	/// Serializes `ObjectMeta` to a `json.Value`.
+	pub fun ToJsonValue(self) -> json.Value {
+		let m: Map[String, json.Value] = [:]
+		if self.name.Len() > 0 {
+			m.Set("name", .Str(self.name))
+		}
+		if self.namespace.Len() > 0 {
+			m.Set("namespace", .Str(self.namespace))
+		}
+		if self.uid.Len() > 0 {
+			m.Set("uid", .Str(self.uid))
+		}
+		if self.resourceVersion.Len() > 0 {
+			m.Set("resourceVersion", .Str(self.resourceVersion))
+		}
+		if self.generation > 0 {
+			m.Set("generation", .Int(self.generation))
+		}
+		if self.creationTimestamp.Len() > 0 {
+			m.Set("creationTimestamp", .Str(self.creationTimestamp))
+		}
+		if self.labels.Len() > 0 {
+			m.Set("labels", StringMapToJson(self.labels))
+		}
+		if self.annotations.Len() > 0 {
+			m.Set("annotations", StringMapToJson(self.annotations))
+		}
+		.Obj(m)
+	}
+}
+
+/// Core container specification used by `Pod` and `Deployment` templates.
+pub struct ContainerSpec {
+	pub name: String
+	pub image: String
+	pub imagePullPolicy: String = ""
+	pub command: List[String] = []
+	pub args: List[String] = []
+	pub containerPorts: List[I64] = []
+}
+
+fun ParseStringList(v: json.Value, field: String) -> List[String] {
+	let out: List[String] = []
+	if let .Some(xs) = v.GetArr(field) {
+		for item in xs {
+			if let .Some(s) = item.AsStr() {
+				out.Push(s)
+			}
+		}
+	}
+	out
+}
+
+fun ParseContainers(specVal: json.Value) -> List[ContainerSpec] {
+	let out: List[ContainerSpec] = []
+	if let .Some(arr) = specVal.GetArr("containers") {
+		for c in arr {
+			let ports: List[I64] = []
+			if let .Some(ps) = c.GetArr("ports") {
+				for p in ps {
+					if let .Some(cp) = p.GetInt("containerPort") {
+						ports.Push(cp)
+					}
+				}
+			}
+			out.Push(ContainerSpec{
+				name: c.GetStr("name") ?? ""
+				image: c.GetStr("image") ?? ""
+				imagePullPolicy: c.GetStr("imagePullPolicy") ?? ""
+				command: ParseStringList(c, "command")
+				args: ParseStringList(c, "args")
+				containerPorts: ports
+			})
+		}
+	}
+	out
+}
+
+fun ContainersToJson(containers: List[ContainerSpec]) -> json.Value {
+	let arr: List[json.Value] = []
+	for c in containers {
+		let m: Map[String, json.Value] = [:]
+		m.Set("name", .Str(c.name))
+		m.Set("image", .Str(c.image))
+		if c.imagePullPolicy.Len() > 0 {
+			m.Set("imagePullPolicy", .Str(c.imagePullPolicy))
+		}
+		if c.command.Len() > 0 {
+			let cmdArr: List[json.Value] = []
+			for s in c.command {
+				cmdArr.Push(.Str(s))
+			}
+			m.Set("command", .Arr(cmdArr))
+		}
+		if c.args.Len() > 0 {
+			let argArr: List[json.Value] = []
+			for s in c.args {
+				argArr.Push(.Str(s))
+			}
+			m.Set("args", .Arr(argArr))
+		}
+		if c.containerPorts.Len() > 0 {
+			let pArr: List[json.Value] = []
+			for cp in c.containerPorts {
+				let pm: Map[String, json.Value] = [:]
+				pm.Set("containerPort", .Int(cp))
+				pArr.Push(.Obj(pm))
+			}
+			m.Set("ports", .Arr(pArr))
+		}
+		arr.Push(.Obj(m))
+	}
+	.Arr(arr)
+}
+
+/// Typed Kubernetes `v1/Pod` resource.
+pub struct Pod {
+	pub apiVersion: String = "v1"
+	pub kind: String = "Pod"
+	pub metadata: ObjectMeta = ObjectMeta{}
+	pub nodeName: String = ""
+	pub serviceAccountName: String = ""
+	pub phase: String = ""
+	pub podIp: String = ""
+	pub hostIp: String = ""
+	pub containers: List[ContainerSpec] = []
+}
+
+def Pod {
+	/// Parses a `Pod` JSON payload into a typed `Pod`.
+	pub fun ParseJson(raw: String) -> Pod ! K8sError {
+		let root = try ParseJsonObject(raw, "Pod")
+		let meta = match root.Get("metadata") {
+			.Some(mv) => try ObjectMeta.FromJson(mv)
+			.None => ObjectMeta{}
+		}
+		var nodeName = ""
+		var saName = ""
+		var containers: List[ContainerSpec] = []
+		if let .Some(spec) = root.Get("spec") {
+			nodeName = spec.GetStr("nodeName") ?? ""
+			saName = spec.GetStr("serviceAccountName") ?? ""
+			containers = ParseContainers(spec)
+		}
+		var phase = ""
+		var podIp = ""
+		var hostIp = ""
+		if let .Some(status) = root.Get("status") {
+			phase = status.GetStr("phase") ?? ""
+			podIp = status.GetStr("podIP") ?? ""
+			hostIp = status.GetStr("hostIP") ?? ""
+		}
+		.Ok(Pod{
+			apiVersion: root.GetStr("apiVersion") ?? "v1"
+			kind: root.GetStr("kind") ?? "Pod"
+			metadata: meta
+			nodeName: nodeName
+			serviceAccountName: saName
+			phase: phase
+			podIp: podIp
+			hostIp: hostIp
+			containers: containers
+		})
+	}
+
+	/// Serializes this `Pod` to Kubernetes JSON.
+	pub fun ToJson(self) -> String {
+		let root: Map[String, json.Value] = [:]
+		root.Set("apiVersion", .Str(self.apiVersion))
+		root.Set("kind", .Str(self.kind))
+		root.Set("metadata", self.metadata.ToJsonValue())
+		let spec: Map[String, json.Value] = [:]
+		if self.nodeName.Len() > 0 {
+			spec.Set("nodeName", .Str(self.nodeName))
+		}
+		if self.serviceAccountName.Len() > 0 {
+			spec.Set("serviceAccountName", .Str(self.serviceAccountName))
+		}
+		spec.Set("containers", ContainersToJson(self.containers))
+		root.Set("spec", .Obj(spec))
+		if self.phase.Len() > 0 || self.podIp.Len() > 0 || self.hostIp.Len() > 0 {
+			let status: Map[String, json.Value] = [:]
+			if self.phase.Len() > 0 {
+				status.Set("phase", .Str(self.phase))
+			}
+			if self.podIp.Len() > 0 {
+				status.Set("podIP", .Str(self.podIp))
+			}
+			if self.hostIp.Len() > 0 {
+				status.Set("hostIP", .Str(self.hostIp))
+			}
+			root.Set("status", .Obj(status))
+		}
+		json.Value.Obj(root).Stringify()
+	}
+}
+
+/// Typed Kubernetes `apps/v1/Deployment` resource.
+pub struct Deployment {
+	pub apiVersion: String = "apps/v1"
+	pub kind: String = "Deployment"
+	pub metadata: ObjectMeta = ObjectMeta{}
+	pub replicas: I64 = 1
+	pub readyReplicas: I64 = 0
+	pub availableReplicas: I64 = 0
+	pub updatedReplicas: I64 = 0
+	pub selectorLabels: Map[String, String] = [:]
+	pub templateLabels: Map[String, String] = [:]
+	pub containers: List[ContainerSpec] = []
+}
+
+def Deployment {
+	/// Parses a `Deployment` JSON payload into a typed `Deployment`.
+	pub fun ParseJson(raw: String) -> Deployment ! K8sError {
+		let root = try ParseJsonObject(raw, "Deployment")
+		let meta = match root.Get("metadata") {
+			.Some(mv) => try ObjectMeta.FromJson(mv)
+			.None => ObjectMeta{}
+		}
+		var replicas: I64 = 1
+		var selLabels: Map[String, String] = [:]
+		var tplLabels: Map[String, String] = [:]
+		var containers: List[ContainerSpec] = []
+		if let .Some(spec) = root.Get("spec") {
+			replicas = spec.GetInt("replicas") ?? 1
+			if let .Some(sel) = spec.Get("selector") {
+				selLabels = ParseStringMap(sel, "matchLabels")
+			}
+			if let .Some(tpl) = spec.Get("template") {
+				if let .Some(tm) = tpl.Get("metadata") {
+					tplLabels = ParseStringMap(tm, "labels")
+				}
+				if let .Some(ts) = tpl.Get("spec") {
+					containers = ParseContainers(ts)
+				}
+			}
+		}
+		var ready: I64 = 0
+		var avail: I64 = 0
+		var updated: I64 = 0
+		if let .Some(status) = root.Get("status") {
+			ready = status.GetInt("readyReplicas") ?? 0
+			avail = status.GetInt("availableReplicas") ?? 0
+			updated = status.GetInt("updatedReplicas") ?? 0
+		}
+		.Ok(Deployment{
+			apiVersion: root.GetStr("apiVersion") ?? "apps/v1"
+			kind: root.GetStr("kind") ?? "Deployment"
+			metadata: meta
+			replicas: replicas
+			readyReplicas: ready
+			availableReplicas: avail
+			updatedReplicas: updated
+			selectorLabels: selLabels
+			templateLabels: tplLabels
+			containers: containers
+		})
+	}
+
+	/// Serializes this `Deployment` to Kubernetes JSON.
+	pub fun ToJson(self) -> String {
+		let root: Map[String, json.Value] = [:]
+		root.Set("apiVersion", .Str(self.apiVersion))
+		root.Set("kind", .Str(self.kind))
+		root.Set("metadata", self.metadata.ToJsonValue())
+		let spec: Map[String, json.Value] = [:]
+		spec.Set("replicas", .Int(self.replicas))
+		let sel: Map[String, json.Value] = [:]
+		sel.Set("matchLabels", StringMapToJson(self.selectorLabels))
+		spec.Set("selector", .Obj(sel))
+		let tplMeta: Map[String, json.Value] = [:]
+		tplMeta.Set("labels", StringMapToJson(self.templateLabels))
+		let tplSpec: Map[String, json.Value] = [:]
+		tplSpec.Set("containers", ContainersToJson(self.containers))
+		let tpl: Map[String, json.Value] = [:]
+		tpl.Set("metadata", .Obj(tplMeta))
+		tpl.Set("spec", .Obj(tplSpec))
+		spec.Set("template", .Obj(tpl))
+		root.Set("spec", .Obj(spec))
+		json.Value.Obj(root).Stringify()
+	}
+}
+
+/// Service port mapping entry for a Kubernetes `v1/Service`.
+pub struct ServicePort {
+	pub name: String = ""
+	pub protocol: String = "TCP"
+	pub port: I64
+	pub targetPort: I64 = 0
+	pub nodePort: I64 = 0
+}
+
+/// Typed Kubernetes `v1/Service` resource.
+pub struct Service {
+	pub apiVersion: String = "v1"
+	pub kind: String = "Service"
+	pub metadata: ObjectMeta = ObjectMeta{}
+	pub serviceType: String = "ClusterIP"
+	pub clusterIp: String = ""
+	pub selector: Map[String, String] = [:]
+	pub ports: List[ServicePort] = []
+}
+
+def Service {
+	/// Parses a `Service` JSON payload into a typed `Service`.
+	pub fun ParseJson(raw: String) -> Service ! K8sError {
+		let root = try ParseJsonObject(raw, "Service")
+		let meta = match root.Get("metadata") {
+			.Some(mv) => try ObjectMeta.FromJson(mv)
+			.None => ObjectMeta{}
+		}
+		var svcType = "ClusterIP"
+		var clusterIp = ""
+		var selector: Map[String, String] = [:]
+		let ports: List[ServicePort] = []
+		if let .Some(spec) = root.Get("spec") {
+			svcType = spec.GetStr("type") ?? "ClusterIP"
+			clusterIp = spec.GetStr("clusterIP") ?? ""
+			selector = ParseStringMap(spec, "selector")
+			if let .Some(arr) = spec.GetArr("ports") {
+				for p in arr {
+					ports.Push(ServicePort{
+						name: p.GetStr("name") ?? ""
+						protocol: p.GetStr("protocol") ?? "TCP"
+						port: p.GetInt("port") ?? 0
+						targetPort: p.GetInt("targetPort") ?? 0
+						nodePort: p.GetInt("nodePort") ?? 0
+					})
+				}
+			}
+		}
+		.Ok(Service{
+			apiVersion: root.GetStr("apiVersion") ?? "v1"
+			kind: root.GetStr("kind") ?? "Service"
+			metadata: meta
+			serviceType: svcType
+			clusterIp: clusterIp
+			selector: selector
+			ports: ports
+		})
+	}
+
+	/// Serializes this `Service` to Kubernetes JSON.
+	pub fun ToJson(self) -> String {
+		let root: Map[String, json.Value] = [:]
+		root.Set("apiVersion", .Str(self.apiVersion))
+		root.Set("kind", .Str(self.kind))
+		root.Set("metadata", self.metadata.ToJsonValue())
+		let spec: Map[String, json.Value] = [:]
+		spec.Set("type", .Str(self.serviceType))
+		if self.clusterIp.Len() > 0 {
+			spec.Set("clusterIP", .Str(self.clusterIp))
+		}
+		if self.selector.Len() > 0 {
+			spec.Set("selector", StringMapToJson(self.selector))
+		}
+		let pArr: List[json.Value] = []
+		for p in self.ports {
+			let pm: Map[String, json.Value] = [:]
+			if p.name.Len() > 0 {
+				pm.Set("name", .Str(p.name))
+			}
+			pm.Set("protocol", .Str(p.protocol))
+			pm.Set("port", .Int(p.port))
+			if p.targetPort > 0 {
+				pm.Set("targetPort", .Int(p.targetPort))
+			}
+			if p.nodePort > 0 {
+				pm.Set("nodePort", .Int(p.nodePort))
+			}
+			pArr.Push(.Obj(pm))
+		}
+		spec.Set("ports", .Arr(pArr))
+		root.Set("spec", .Obj(spec))
+		json.Value.Obj(root).Stringify()
+	}
+}
+
+/// Typed Kubernetes `v1/ConfigMap` resource.
+pub struct ConfigMap {
+	pub apiVersion: String = "v1"
+	pub kind: String = "ConfigMap"
+	pub metadata: ObjectMeta = ObjectMeta{}
+	pub data: Map[String, String] = [:]
+	pub binaryData: Map[String, String] = [:]
+}
+
+def ConfigMap {
+	/// Parses a `ConfigMap` JSON payload into a typed `ConfigMap`.
+	pub fun ParseJson(raw: String) -> ConfigMap ! K8sError {
+		let root = try ParseJsonObject(raw, "ConfigMap")
+		let meta = match root.Get("metadata") {
+			.Some(mv) => try ObjectMeta.FromJson(mv)
+			.None => ObjectMeta{}
+		}
+		.Ok(ConfigMap{
+			apiVersion: root.GetStr("apiVersion") ?? "v1"
+			kind: root.GetStr("kind") ?? "ConfigMap"
+			metadata: meta
+			data: ParseStringMap(root, "data")
+			binaryData: ParseStringMap(root, "binaryData")
+		})
+	}
+
+	/// Serializes this `ConfigMap` to Kubernetes JSON.
+	pub fun ToJson(self) -> String {
+		let root: Map[String, json.Value] = [:]
+		root.Set("apiVersion", .Str(self.apiVersion))
+		root.Set("kind", .Str(self.kind))
+		root.Set("metadata", self.metadata.ToJsonValue())
+		if self.data.Len() > 0 {
+			root.Set("data", StringMapToJson(self.data))
+		}
+		if self.binaryData.Len() > 0 {
+			root.Set("binaryData", StringMapToJson(self.binaryData))
+		}
+		json.Value.Obj(root).Stringify()
+	}
+}
+
+/// Typed Kubernetes `v1/Secret` resource with base64 decoding helper.
+pub struct Secret {
+	pub apiVersion: String = "v1"
+	pub kind: String = "Secret"
+	pub metadata: ObjectMeta = ObjectMeta{}
+	pub secretType: String = "Opaque"
+	pub data: Map[String, String] = [:]
+	pub stringData: Map[String, String] = [:]
+}
+
+def Secret {
+	/// Parses a `Secret` JSON payload into a typed `Secret`.
+	pub fun ParseJson(raw: String) -> Secret ! K8sError {
+		let root = try ParseJsonObject(raw, "Secret")
+		let meta = match root.Get("metadata") {
+			.Some(mv) => try ObjectMeta.FromJson(mv)
+			.None => ObjectMeta{}
+		}
+		.Ok(Secret{
+			apiVersion: root.GetStr("apiVersion") ?? "v1"
+			kind: root.GetStr("kind") ?? "Secret"
+			metadata: meta
+			secretType: root.GetStr("type") ?? "Opaque"
+			data: ParseStringMap(root, "data")
+			stringData: ParseStringMap(root, "stringData")
+		})
+	}
+
+	/// Base64-decodes the value stored at `self.data[key]`.
+	pub fun DecodeData(self, key: String) -> List[U8] ! K8sError {
+		let b64 = match self.data.Get(key) {
+			.Some(v) => v
+			.None => return .Err(K8sError.New(.NotFound, "secret key not found: " + key))
+		}
+		match encoding.Base64Decode(b64) {
+			.Ok(bs) => .Ok(bs)
+			.Err(e) => .Err(K8sError.New(.Parse, "invalid base64 in secret data[" + key + "]: " + e.ToString()))
+		}
+	}
+
+	/// Serializes this `Secret` to Kubernetes JSON.
+	pub fun ToJson(self) -> String {
+		let root: Map[String, json.Value] = [:]
+		root.Set("apiVersion", .Str(self.apiVersion))
+		root.Set("kind", .Str(self.kind))
+		root.Set("metadata", self.metadata.ToJsonValue())
+		root.Set("type", .Str(self.secretType))
+		if self.data.Len() > 0 {
+			root.Set("data", StringMapToJson(self.data))
+		}
+		if self.stringData.Len() > 0 {
+			root.Set("stringData", StringMapToJson(self.stringData))
+		}
+		json.Value.Obj(root).Stringify()
+	}
+}

@@ -1,0 +1,413 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.fs
+import std.sync
+import std.testing
+import tls
+
+// Helper generating a valid Ed25519 self-signed X.509 cert PEM + PKCS#8 Ed25519 private key PEM.
+fun MakeValidClientCertAndKeyPem() -> struct(String, String) ! String {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("k8s-client", ["k8s-client"], []) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e.ToString())
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	// PKCS#8 v1 Ed25519 DER prefix (16 bytes) + 32-byte seed:
+	// 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20
+	let pkcs8: List[U8] = [
+		0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8,
+		0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+	]
+	pkcs8.AppendAll(srvCfg.ed25519Seed)
+	let keyPem = tls.EncodePemBlock("PRIVATE KEY", pkcs8)
+	.Ok(.(certPem, keyPem))
+}
+
+@Test
+fun TestKubeConfigClientCertValidationAndFailClosed(t: ^testing.Test) {
+	let pair = match MakeValidClientCertAndKeyPem() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("cert/key gen failed: " + e)
+			return
+		}
+	}
+	let certB64 = encoding.Base64Encode(pair.0.Bytes())
+	let keyB64 = encoding.Base64Encode(pair.1.Bytes())
+
+	// 1. Inline client-certificate-data + client-key-data parse and validate cleanly.
+	let yamlInline = "apiVersion: v1\n" + "kind: Config\n" + "current-context: prod\n" + "clusters:\n" +
+		"- name: c1\n" + "  cluster:\n" + "    server: https://127.0.0.1:6443\n" + "contexts:\n" +
+		"- name: prod\n" + "  context:\n" + "    cluster: c1\n" + "    user: mtls-user\n" +
+		"    namespace: payments\n" + "users:\n" + "- name: mtls-user\n" + "  user:\n" +
+		"    client-certificate-data: \"" + certB64 + "\"\n" + "    client-key-data: \"" + keyB64 +
+		"\"\n"
+
+	let cfg = match KubeConfig.ParseYaml(yamlInline) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseYaml mTLS failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cfg.HasClientCert())
+	t.Equal(cfg.defaultNamespace, "payments")
+	t.Assert(cfg.clientCertPem.Contains("BEGIN CERTIFICATE"))
+	t.Assert(cfg.clientKeyPem.Contains("BEGIN PRIVATE KEY"))
+	t.Assert(cfg.Validate().IsOk())
+
+	// K8sClient.New MUST fail closed with Unsupported (NEVER silently ignore/downgrade mTLS credentials).
+	match K8sClient.New(cfg) {
+		.Ok(_) => t.Fail("K8sClient.New must fail closed on mTLS until tls supports client certs")
+		.Err(e) => t.Assert(e.kind == .Unsupported)
+	}
+
+	// 2. Half-configured mTLS (cert without key) must be rejected with InvalidConfig.
+	let yamlHalf = "apiVersion: v1\n" + "current-context: prod\n" + "clusters:\n" + "- name: c1\n" +
+		"  cluster:\n" + "    server: https://127.0.0.1:6443\n" + "contexts:\n" + "- name: prod\n" +
+		"  context:\n" + "    cluster: c1\n" + "    user: u1\n" + "users:\n" + "- name: u1\n" +
+		"  user:\n" + "    client-certificate-data: \"" + certB64 + "\"\n"
+	match KubeConfig.ParseYaml(yamlHalf) {
+		.Ok(_) => t.Fail("expected InvalidConfig for cert without key")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
+	}
+
+	// 3. Invalid private key PEM must be rejected.
+	let badKeyB64 = encoding.Base64Encode("not-a-private-key".Bytes())
+	let yamlBadKey = "apiVersion: v1\n" + "current-context: prod\n" + "clusters:\n" + "- name: c1\n" +
+		"  cluster:\n" + "    server: https://127.0.0.1:6443\n" + "contexts:\n" + "- name: prod\n" +
+		"  context:\n" + "    cluster: c1\n" + "    user: u1\n" + "users:\n" + "- name: u1\n" +
+		"  user:\n" + "    client-certificate-data: \"" + certB64 + "\"\n" +
+		"    client-key-data: \"" + badKeyB64 + "\"\n"
+	match KubeConfig.ParseYaml(yamlBadKey) {
+		.Ok(_) => t.Fail("expected InvalidConfig for invalid client-key-data PEM")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
+	}
+
+	// 4. File-based client-certificate / client-key resolution via KubeConfig.ParseFile.
+	let dir = t.TempDir()
+	_ = fs.WriteText(dir + "/client.crt", pair.0)
+	_ = fs.WriteText(dir + "/client.key", pair.1)
+	let yamlFiles = "apiVersion: v1\n" + "current-context: prod\n" + "clusters:\n" + "- name: c1\n" +
+		"  cluster:\n" + "    server: https://127.0.0.1:6443\n" + "contexts:\n" + "- name: prod\n" +
+		"  context:\n" + "    cluster: c1\n" + "    user: u1\n" + "users:\n" + "- name: u1\n" +
+		"  user:\n" + "    client-certificate: client.crt\n" + "    client-key: client.key\n"
+	_ = fs.WriteText(dir + "/kubeconfig.yaml", yamlFiles)
+	let fileCfg = match KubeConfig.ParseFile(dir + "/kubeconfig.yaml") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseFile failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(fileCfg.HasClientCert())
+	t.Assert(fileCfg.clientCertPem.Contains("BEGIN CERTIFICATE"))
+	t.Assert(fileCfg.clientKeyPem.Contains("BEGIN PRIVATE KEY"))
+}
+
+@Test
+fun TestWatchStreamIncrementalChunksResumeAndBounds(t: ^testing.Test) {
+	var stream = match WatchStream.New(K8sLimits.Default(), "100") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("WatchStream.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let seen: List[String] = []
+	let onEv: (WatchEvent) -> Bool ! K8sError = (ev) => {
+		seen.Push(ev.kind.WireName() + ":" + ev.resourceVersion)
+		.Ok(true)
+	}
+
+	// Split 3 NDJSON events across arbitrary mid-JSON chunk boundaries (including CRLF and blank lines).
+	let line1 = "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"101\"}}}\r\n"
+	let line2 = """
+
+		{"type":"MODIFIED","object":{"metadata":{"name":"p1","resourceVersion":"102"}}}
+
+		"""
+	let line3 = #"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"105"}}}"#
+	let full = line1 + line2 + line3
+
+	let c1 = full.Slice(0, 27)
+	let c2 = full.Slice(27, 95)
+	let c3 = full.Slice(95, full.Len())
+
+	let n1 = match stream.Feed(c1, onEv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 1 failed: " + e.ToString())
+			return
+		}
+	}
+	let n2 = match stream.Feed(c2, onEv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 2 failed: " + e.ToString())
+			return
+		}
+	}
+	let n3 = match stream.Feed(c3, onEv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Feed 3 failed: " + e.ToString())
+			return
+		}
+	}
+	let nf = match stream.Finish(onEv) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("Finish failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(n1 + n2 + n3 + nf, 3)
+	t.Equal(stream.EventsDelivered(), 3)
+	t.Equal(stream.LastResourceVersion(), "105")
+	t.Equal(seen[0], "ADDED:101")
+	t.Equal(seen[1], "MODIFIED:102")
+	t.Equal(seen[2], "BOOKMARK:105")
+
+	// Bounded line buffer rejects oversize partial chunk before buffering.
+	var tinyLimits = K8sLimits.Default()
+	tinyLimits.maxWatchLineBytes = 16
+	var tight = match WatchStream.New(tinyLimits, "") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	match tight.Feed(#"{"type":"ADDED","object":{"metadata":{"name":"too-long"}}}"#, onEv) {
+		.Ok(_) => t.Fail("expected LimitExceeded for oversize partial chunk")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Early cancellation when callback returns false.
+	var cancelStream = match WatchStream.New(K8sLimits.Default(), "") {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	let stopAfterOne: (WatchEvent) -> Bool ! K8sError = (_ev) => .Ok(false)
+	let stoppedCount = match cancelStream.Feed(line1 + line2, stopAfterOne) {
+		.Ok(n) => n
+		.Err(_) => -1
+	}
+	t.Equal(stoppedCount, 1)
+	t.Assert(cancelStream.IsStopped())
+}
+
+@Test
+fun TestInformerSyncWatchCallbacksBoundsAndConcurrency(t: ^testing.Test) {
+	var cfg = InformerConfig.Default()
+	cfg.maxItems = 3
+	let inf = match Informer.New(cfg) {
+		.Ok(i) => i
+		.Err(e) => {
+			t.Fail("Informer.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let addCount = box 0
+	let updCount = box 0
+	let delCount = box 0
+	inf.OnAdd { ev =>
+		_ = inf.Get(ev.namespace, ev.name)
+		*addCount += 1
+	}
+	// Verify callback can read cache without deadlocking!
+	inf.OnUpdate { _ev =>
+		*updCount += 1
+	}
+	inf.OnDelete { _ev =>
+		*delCount += 1
+	}
+
+	let listJson = #"{"metadata":{"resourceVersion":"10"},"items":["# +
+		#"{"metadata":{"namespace":"default","name":"pod-a","resourceVersion":"9"}},"# +
+		#"{"metadata":{"namespace":"default","name":"pod-b","resourceVersion":"10"}}"# + "]}"
+	let synced = match inf.SyncListJson(listJson) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("SyncListJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(synced, 2)
+	t.Equal(inf.ResourceVersion(), "10")
+	t.Equal(*addCount, 2)
+	t.Assert(inf.Get("default", "pod-a").IsSome())
+
+	// Apply Watch MODIFIED, ADDED, BOOKMARK, and DELETED events.
+	match inf.ApplyWatchEvent(WatchEvent{
+		kind: .Modified
+		resourceVersion: "11"
+		objectJson: #"{"metadata":{"namespace":"default","name":"pod-a","resourceVersion":"11"},"status":{"phase":"Running"}}"#
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ApplyWatchEvent MODIFIED failed: " + e.ToString())
+	}
+	match inf.ApplyWatchEvent(WatchEvent{
+		kind: .Added
+		resourceVersion: "12"
+		objectJson: #"{"metadata":{"namespace":"default","name":"pod-c","resourceVersion":"12"}}"#
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ApplyWatchEvent ADDED failed: " + e.ToString())
+	}
+	t.Equal(inf.Len(), 3)
+	t.Equal(*addCount, 3)
+	t.Equal(*updCount, 1)
+
+	// 4th unique item must be rejected with LimitExceeded (maxItems = 3).
+	match inf.ApplyWatchEvent(WatchEvent{
+		kind: .Added
+		resourceVersion: "13"
+		objectJson: #"{"metadata":{"namespace":"default","name":"pod-d","resourceVersion":"13"}}"#
+	}) {
+		.Ok(_) => t.Fail("expected LimitExceeded when exceeding maxItems")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// DELETED removes pod-b cleanly.
+	match inf.ApplyWatchEvent(WatchEvent{
+		kind: .Deleted
+		resourceVersion: "14"
+		objectJson: #"{"metadata":{"namespace":"default","name":"pod-b","resourceVersion":"14"}}"#
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ApplyWatchEvent DELETED failed: " + e.ToString())
+	}
+	t.Equal(inf.Len(), 2)
+	t.Equal(*delCount, 1)
+	t.Assert(inf.Get("default", "pod-b").IsNone())
+
+	// Concurrent reader + writer stress check (verified under --race).
+	let wg = sync.WaitGroup.New()
+	wg.Add(2)
+	let readerTask = spawn {
+		defer {
+			wg.Done()
+		}
+		var i: I64 = 0
+		for i < 50 {
+			_ = inf.List()
+			_ = inf.Get("default", "pod-a")
+			i += 1
+		}
+		true
+	}
+	let writerTask = spawn {
+		defer {
+			wg.Done()
+		}
+		var i: I64 = 0
+		for i < 20 {
+			_ = inf.ApplyWatchEvent(WatchEvent{
+				kind: .Bookmark
+				resourceVersion: (20 + i).ToString()
+				objectJson: "{}"
+			})
+			i += 1
+		}
+		true
+	}
+	wg.Wait()
+	t.Assert(readerTask.Join())
+	t.Assert(writerTask.Join())
+	t.Equal(inf.ResourceVersion(), "39")
+}
+
+@Test
+fun TestTypedCoreResourcesRoundTrip(t: ^testing.Test) {
+	// 1. Pod
+	let podJson = #"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"prod","uid":"u-1","resourceVersion":"42","labels":{"app":"web"}},"spec":{"nodeName":"n-1","serviceAccountName":"web-sa","containers":[{"name":"nginx","image":"nginx:1.27","ports":[{"containerPort":8080}]}]},"status":{"phase":"Running","podIP":"10.0.0.5"}}"#
+	let pod = match Pod.ParseJson(podJson) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Pod.ParseJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pod.metadata.name, "web-0")
+	t.Equal(pod.metadata.namespace, "prod")
+	t.Equal(pod.phase, "Running")
+	t.Equal(pod.containers.Len(), 1)
+	t.Equal(pod.containers[0].containerPorts[0], 8080)
+	let pod2 = match Pod.ParseJson(pod.ToJson()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Pod round-trip failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pod2.metadata.name, "web-0")
+	t.Equal(pod2.podIp, "10.0.0.5")
+
+	// 2. Deployment
+	let depJson = #"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api","namespace":"prod","generation":3},"spec":{"replicas":4,"selector":{"matchLabels":{"app":"api"}},"template":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"api:v2"}]}}},"status":{"readyReplicas":4,"availableReplicas":4,"updatedReplicas":4}}"#
+	let dep = match Deployment.ParseJson(depJson) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Deployment.ParseJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(dep.replicas, 4)
+	t.Equal(dep.readyReplicas, 4)
+	t.Equal(dep.selectorLabels.GetOr("app", ""), "api")
+	let dep2 = match Deployment.ParseJson(dep.ToJson()) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Deployment round-trip failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(dep2.replicas, 4)
+	t.Equal(dep2.containers[0].image, "api:v2")
+
+	// 3. Service
+	let svcJson = #"{"apiVersion":"v1","kind":"Service","metadata":{"name":"api-svc","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.10","selector":{"app":"api"},"ports":[{"name":"http","protocol":"TCP","port":80,"targetPort":8080}]}}"#
+	let svc = match Service.ParseJson(svcJson) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Service.ParseJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(svc.clusterIp, "10.96.0.10")
+	t.Equal(svc.ports.Len(), 1)
+	t.Equal(svc.ports[0].port, 80)
+	t.Assert(Service.ParseJson(svc.ToJson()).IsOk())
+
+	// 4. ConfigMap
+	let cmJson = #"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"app-cfg","namespace":"prod"},"data":{"LOG_LEVEL":"info"}}"#
+	let cm = match ConfigMap.ParseJson(cmJson) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConfigMap.ParseJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(cm.data.GetOr("LOG_LEVEL", ""), "info")
+	t.Assert(ConfigMap.ParseJson(cm.ToJson()).IsOk())
+
+	// 5. Secret with base64 DecodeData
+	let tokB64 = encoding.Base64Encode("super-secret-token".Bytes())
+	let secJson = #"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"db-creds","namespace":"prod"},"type":"Opaque","data":{"token":""# +
+		tokB64 + "\"}}"
+	let sec = match Secret.ParseJson(secJson) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Secret.ParseJson failed: " + e.ToString())
+			return
+		}
+	}
+	match sec.DecodeData("token") {
+		.Ok(bs) => t.Equal(String.FromBytes(bs.AsSlice()), "super-secret-token")
+		.Err(e) => t.Fail("Secret.DecodeData failed: " + e.ToString())
+	}
+	t.Assert(sec.DecodeData("missing").IsErr())
+	t.Assert(Secret.ParseJson(sec.ToJson()).IsOk())
+}
