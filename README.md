@@ -32,7 +32,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/k8s" = "0.1.3"
+"lin-community/k8s" = "0.1.5"
 ```
 
 ## Quick Start
@@ -98,18 +98,16 @@ fun SyncAndWatch(listJson: String, ndjsonChunk: String) -> Unit ! k8s.K8sError {
 - **Typed Core Resources**: `ObjectMeta`, `ContainerSpec`, `Pod`, `Deployment`, `ServicePort`, `Service`, `ConfigMap`, `Secret` (`DecodeData`)
 - **Client**: `K8sClient` (`New`, `GetResource`, `ListResources`, `CreateResource`, `PatchResource`, `PatchResourceWithType`, `DeleteResource`, `WatchResources`, `WatchStreamResources`, `CloseIdleConnections`)
 
-## Performance Baselines (Historical)
+## Benchmarks
 
-Historical baseline measured on `lin 0.20.2` (`aarch64-macos`, `samples=5`, `warmup=50ms`, `time=200ms`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`):
 
-```text
-Benchmark                              Median       +/-         Mean    Throughput        B/op    allocs/op
------------------------------------------------------------------------------------------------------------
-BenchParseKubeconfig                 259.9 us     24.4%     260.9 us             -      7.8 KB           74
-BenchParseWatchNdjson100               4.0 ms      5.6%       4.2 ms      3.9 MB/s    374.6 KB         2101
-BenchBuildResourceUrl                  5.5 us     18.2%       6.0 us             -       164 B            4
-BenchValidateDns1123                 430.8 ns     21.1%     446.7 ns             -         0 B            0
-```
+| Benchmark | `0.1.4` | `0.1.5` | Speedup | Heap / Allocs (`0.1.4 -> 0.1.5`) |
+| --- | --- | --- | --- | --- |
+| `BenchParseWatchNdjson100` | `887.2 us` (`17.8 MB/s`) | **`95.9 us`** (`164.9 MB/s`) | **9.25×** | `356.2 KB / 2,003a` -> **`9.9 KB / 7a`** |
+| `BenchBuildResourceUrl` | `763.9 ns` | **`474.4 ns`** | **1.61×** | `177 B / 3a` -> **`81 B / 1a`** |
+| `BenchValidateDns1123` | `33.3 ns` | **`30.8 ns`** | **1.08×** | `0 B / 0a` -> **`0 B / 0a`** |
+| `BenchParseKubeconfig` | `27.4 us` | **`27.5 us`** | `1.00×` | `7.8 KB / 74a` -> **`7.7 KB / 71a`** |
 
 ## Known Limitations
 

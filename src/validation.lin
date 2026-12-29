@@ -6,24 +6,28 @@ const MAX_API_PATH_LEN: I64 = 256
 const MAX_QUERY_LEN: I64 = 8192
 const MAX_HEADER_TOKEN_LEN: I64 = 16384
 
-const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+const HEX_UPPER_STR: String = "0123456789ABCDEF"
 
+@Inline
 @NoGC
 fun IsLowerAlphaNum(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
 }
 
+@Inline
 @NoGC
 fun IsDnsLabelChar(b: U8) -> Bool {
 	IsLowerAlphaNum(b) || b == b'-'
 }
 
+@Inline
 @NoGC
 fun IsQueryUnreserved(b: U8) -> Bool {
 	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
 		b == b'-' || b == b'.' || b == b'_' || b == b'~'
 }
 
+@Inline
 @NoGC
 fun IsValidDns1123LabelBytes(data: Slice[U8]) -> Bool {
 	let n = data.Len()
@@ -43,6 +47,7 @@ fun IsValidDns1123LabelBytes(data: Slice[U8]) -> Bool {
 	true
 }
 
+@Inline
 @NoGC
 fun IsValidDns1123SubdomainBytes(data: Slice[U8]) -> Bool {
 	let n = data.Len()
@@ -105,10 +110,7 @@ pub fun ValidateObjectName(name: String) -> Unit ! K8sError {
 	.Ok(.())
 }
 
-/// Validates and normalizes a Kubernetes API group path such as `/api/v1` or `/apis/apps/v1`.
-/// Strips a single trailing `/` when present; rejects traversal, query, fragment, and control bytes.
-pub fun ValidateApiPath(apiPath: String) -> String ! K8sError {
-	let raw = apiPath.Bytes()
+fun ValidateApiPathEnd(raw: Slice[U8]) -> I64 ! K8sError {
 	var end = raw.Len()
 	if end == 0 || end > MAX_API_PATH_LEN {
 		return .Err(K8sError.New(.InvalidName, "invalid apiPath length"))
@@ -144,7 +146,18 @@ pub fun ValidateApiPath(apiPath: String) -> String ! K8sError {
 	if segCount < 2 || segCount > 3 {
 		return .Err(K8sError.New(.InvalidName, "apiPath must match /api/<v> or /apis/<group>/<v>"))
 	}
-	.Ok(String.FromBytes(raw[0..end]))
+	.Ok(end)
+}
+
+/// Validates and normalizes a Kubernetes API group path such as `/api/v1` or `/apis/apps/v1`.
+/// Strips a single trailing `/` when present; rejects traversal, query, fragment, and control bytes.
+pub fun ValidateApiPath(apiPath: String) -> String ! K8sError {
+	let raw = apiPath.Bytes()
+	let end = try ValidateApiPathEnd(raw)
+	if end == raw.Len() {
+		return .Ok(apiPath)
+	}
+	.Ok(apiPath.Slice(0, end))
 }
 
 /// Validates a bearer token or header value against CR/LF/NUL/control injection and oversize inputs.
@@ -164,44 +177,57 @@ pub fun ValidateHeaderToken(token: String, field: String) -> Unit ! K8sError {
 	.Ok(.())
 }
 
-/// Validates a Kubernetes API server base URL (`http://` or `https://`), stripping any trailing `/`.
-/// Rejects userinfo (`@`), query strings, fragments, whitespace, and control characters.
-pub fun ValidateServerUrl(raw: String) -> String ! K8sError {
-	let trimmed = raw.Trim()
-	let bs = trimmed.Bytes()
-	if bs.Len() == 0 {
+struct UrlSpan {
+	start: I64
+	end: I64
+}
+
+@Inline
+@NoGC
+fun IsAsciiTrimSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 11u8 || b == 12u8
+}
+
+fun ValidateServerUrlSpan(rawBs: Slice[U8]) -> UrlSpan ! K8sError {
+	var start: I64 = 0
+	var rawEnd = rawBs.Len()
+	for start < rawEnd && IsAsciiTrimSpace(rawBs[start]) {
+		start += 1
+	}
+	for rawEnd > start && IsAsciiTrimSpace(rawBs[rawEnd - 1]) {
+		rawEnd -= 1
+	}
+	let bs = rawBs[start..rawEnd]
+	let n = bs.Len()
+	if n == 0 {
 		return .Err(K8sError.New(.InvalidConfig, "serverUrl must not be empty"))
 	}
 	var schemeLen: I64 = 0
-	if trimmed.StartsWith("https://") {
+	if n >= 8 && bs[0] == b'h' && bs[1] == b't' && bs[2] == b't' && bs[3] == b'p' &&
+			bs[4] == b's' && bs[5] == b':' && bs[6] == b'/' && bs[7] == b'/' {
 		schemeLen = 8
-	} else if trimmed.StartsWith("http://") {
+	} else if n >= 7 && bs[0] == b'h' && bs[1] == b't' && bs[2] == b't' && bs[3] == b'p' &&
+			bs[4] == b':' && bs[5] == b'/' && bs[6] == b'/' {
 		schemeLen = 7
 	} else {
 		return .Err(K8sError.New(.InvalidConfig, "serverUrl must use http:// or https://"))
 	}
-	var i: I64 = 0
-	for i < bs.Len() {
+	var i: I64 = schemeLen
+	var authEnd = n
+	for i < n {
 		let b = bs[i]
 		if b <= 0x20u8 || b == 0x7Fu8 || b == b'?' || b == b'#' || b == b'\\' {
 			return .Err(K8sError.New(.InvalidConfig, "serverUrl contains forbidden character"))
 		}
-		i += 1
-	}
-	let rest = bs[schemeLen..bs.Len()]
-	if rest.Len() == 0 {
-		return .Err(K8sError.New(.InvalidConfig, "serverUrl is missing host"))
-	}
-	var authEnd = rest.Len()
-	i = 0
-	for i < rest.Len() {
-		if rest[i] == b'/' {
+		if b == b'/' && authEnd == n {
 			authEnd = i
-			break
 		}
 		i += 1
 	}
-	let auth = rest[0..authEnd]
+	if n <= schemeLen {
+		return .Err(K8sError.New(.InvalidConfig, "serverUrl is missing host"))
+	}
+	let auth = bs[schemeLen..authEnd]
 	if auth.Len() == 0 {
 		return .Err(K8sError.New(.InvalidConfig, "serverUrl is missing host"))
 	}
@@ -255,8 +281,8 @@ pub fun ValidateServerUrl(raw: String) -> String ! K8sError {
 			try ValidatePortDigits(auth[colonIdx + 1..auth.Len()])
 		}
 	}
-	let pathPart = rest[authEnd..rest.Len()]
-	if pathPart.Len() > 0 {
+	if authEnd < n {
+		let pathPart = bs[authEnd..n]
 		i = 0
 		for i < pathPart.Len() - 1 {
 			if pathPart[i] == b'.' && pathPart[i + 1] == b'.' {
@@ -265,11 +291,22 @@ pub fun ValidateServerUrl(raw: String) -> String ! K8sError {
 			i += 1
 		}
 	}
-	var end = bs.Len()
-	for end > schemeLen + authEnd && bs[end - 1] == b'/' {
+	var end = n
+	for end > authEnd && bs[end - 1] == b'/' {
 		end -= 1
 	}
-	.Ok(String.FromBytes(bs[0..end]))
+	.Ok(UrlSpan{ start: start; end: start + end })
+}
+
+/// Validates a Kubernetes API server base URL (`http://` or `https://`), stripping any trailing `/`.
+/// Rejects userinfo (`@`), query strings, fragments, whitespace, and control characters.
+pub fun ValidateServerUrl(raw: String) -> String ! K8sError {
+	let rawBs = raw.Bytes()
+	let span = try ValidateServerUrlSpan(rawBs)
+	if span.start == 0 && span.end == rawBs.Len() {
+		return .Ok(raw)
+	}
+	.Ok(raw.Slice(span.start, span.end))
 }
 
 fun ValidatePortDigits(portBytes: Slice[U8]) -> Unit ! K8sError {
@@ -292,10 +329,27 @@ fun ValidatePortDigits(portBytes: Slice[U8]) -> Unit ! K8sError {
 	.Ok(.())
 }
 
+@NoGC
+fun NeedsPercentEncode(bs: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		if !IsQueryUnreserved(bs[i]) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 /// Percent-encodes a query parameter value according to RFC 3986 unreserved characters.
 pub fun PercentEncodeQueryValue(s: String) -> String {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+	if !NeedsPercentEncode(bs) {
+		return s
+	}
+	let hex = HEX_UPPER_STR.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
 	var i: I64 = 0
 	for i < bs.Len() {
 		let b = bs[i]
@@ -305,12 +359,24 @@ pub fun PercentEncodeQueryValue(s: String) -> String {
 			let hi = ((b >> 4) & 0x0Fu8) as I64
 			let lo = (b & 0x0Fu8) as I64
 			sb.AppendByte(b'%')
-			sb.AppendByte(HEX_UPPER[hi])
-			sb.AppendByte(HEX_UPPER[lo])
+			sb.AppendByte(hex[hi])
+			sb.AppendByte(hex[lo])
 		}
 		i += 1
 	}
 	sb.Build()
+}
+
+@Inline
+@NoGC
+fun CopyToUrlBuf128(var buf: Array[U8, 128], pos: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		buf[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
 }
 
 /// Builds a strictly validated Kubernetes API resource URL.
@@ -322,27 +388,51 @@ pub fun BuildResourceUrl(
 	resource: String,
 	name: String,
 ) -> String ! K8sError {
-	let base = try ValidateServerUrl(serverUrl)
-	let normApi = try ValidateApiPath(apiPath)
-	try ValidateResource(resource)
-	let hasNs = namespace.Len() > 0
+	let srvBs = serverUrl.Bytes()
+	let srvSpan = try ValidateServerUrlSpan(srvBs)
+	let apiBs = apiPath.Bytes()
+	let apiEnd = try ValidateApiPathEnd(apiBs)
+	let resBs = resource.Bytes()
+	if !IsValidDns1123LabelBytes(resBs) {
+		return .Err(K8sError.New(.InvalidName, "invalid resource name (expected DNS-1123 label)"))
+	}
+	let nsBs = namespace.Bytes()
+	let hasNs = nsBs.Len() > 0
+	if hasNs && !IsValidDns1123LabelBytes(nsBs) {
+		return .Err(K8sError.New(.InvalidName, "invalid namespace (expected DNS-1123 label)"))
+	}
+	let nameBs = name.Bytes()
+	let hasName = nameBs.Len() > 0
+	if hasName && !IsValidDns1123SubdomainBytes(nameBs) {
+		return .Err(K8sError.New(.InvalidName, "invalid object name (expected DNS-1123 subdomain)"))
+	}
+	let baseLen = srvSpan.end - srvSpan.start
+	var totalLen = baseLen + apiEnd + 1 + resBs.Len()
 	if hasNs {
-		try ValidateNamespace(namespace)
-	}
-	let hasName = name.Len() > 0
-	if hasName {
-		try ValidateObjectName(name)
-	}
-	var cap = base.Len() + normApi.Len() + resource.Len() + 4
-	if hasNs {
-		cap += 12 + namespace.Len()
+		totalLen += 12 + nsBs.Len()
 	}
 	if hasName {
-		cap += 1 + name.Len()
+		totalLen += 1 + nameBs.Len()
 	}
-	let sb = StringBuilder.WithCapacity(cap)
-	sb.Append(base)
-	sb.Append(normApi)
+	if totalLen <= 128 {
+		var buf = Array[U8, 128].Zero()
+		var p = CopyToUrlBuf128(var buf, 0, srvBs[srvSpan.start..srvSpan.end])
+		p = CopyToUrlBuf128(var buf, p, apiBs[0..apiEnd])
+		if hasNs {
+			p = CopyToUrlBuf128(var buf, p, b"/namespaces/")
+			p = CopyToUrlBuf128(var buf, p, nsBs)
+		}
+		buf[p] = b'/'
+		p = CopyToUrlBuf128(var buf, p + 1, resBs)
+		if hasName {
+			buf[p] = b'/'
+			p = CopyToUrlBuf128(var buf, p + 1, nameBs)
+		}
+		return .Ok(String.FromBytes(buf.AsSlice()[0..p]))
+	}
+	let sb = StringBuilder.WithCapacity(totalLen)
+	sb.Append(serverUrl.Slice(srvSpan.start, srvSpan.end))
+	sb.Append(apiPath.Slice(0, apiEnd))
 	if hasNs {
 		sb.Append("/namespaces/")
 		sb.Append(namespace)
@@ -401,7 +491,7 @@ pub fun BuildWatchUrl(
 	}
 	if timeoutSeconds > 0 {
 		sb.Append("&timeoutSeconds=")
-		sb.Append(timeoutSeconds.ToString())
+		sb.AppendI64(timeoutSeconds)
 	}
 	if labelSelector.Len() > 0 {
 		sb.Append("&labelSelector=")

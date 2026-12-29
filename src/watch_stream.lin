@@ -38,6 +38,40 @@ def WatchStream {
 		self.stopped
 	}
 
+	fun EmitSpan(
+		var self,
+		raw: String,
+		bs: Slice[U8],
+		start: I64,
+		rawEnd: I64,
+		onEvent: (WatchEvent) -> Bool ! K8sError,
+	) -> Bool ! K8sError {
+		var end = rawEnd
+		if end > start && bs[end - 1] == b'\r' {
+			end -= 1
+		}
+		let lineLen = end - start
+		if lineLen > self.limits.maxWatchLineBytes {
+			return .Err(K8sError.New(.LimitExceeded, "watch event line exceeds maxWatchLineBytes"))
+		}
+		if lineLen == 0 || IsAsciiBlankSlice(bs[start..end]) {
+			return .Ok(false)
+		}
+		if self.eventsDelivered >= self.limits.maxWatchEvents {
+			return .Err(K8sError.New(.LimitExceeded, "watch event count exceeds maxWatchEvents"))
+		}
+		let ev = try ParseWatchSpanValidated(raw, bs, start, end)
+		if ev.resourceVersion.Len() > 0 {
+			self.lastResourceVersion = ev.resourceVersion
+		}
+		self.eventsDelivered += 1
+		let keepGoing = try onEvent(ev)
+		if !keepGoing {
+			self.stopped = true
+		}
+		.Ok(true)
+	}
+
 	fun EmitLine(var self, lineBytes: Slice[U8], onEvent: (WatchEvent) -> Bool ! K8sError) -> Bool ! K8sError {
 		var end = lineBytes.Len()
 		if end > 0 && lineBytes[end - 1] == b'\r' {
@@ -53,7 +87,7 @@ def WatchStream {
 			return .Err(K8sError.New(.LimitExceeded, "watch event count exceeds maxWatchEvents"))
 		}
 		let lineStr = String.FromBytes(lineBytes[0..end])
-		let ev = try ParseWatchLine(lineStr, self.limits)
+		let ev = try ParseWatchSpanValidated(lineStr, lineStr.Bytes(), 0, lineStr.Len())
 		if ev.resourceVersion.Len() > 0 {
 			self.lastResourceVersion = ev.resourceVersion
 		}
@@ -111,7 +145,7 @@ def WatchStream {
 						delivered += 1
 					}
 				} else {
-					let emitted = try self.EmitLine(bs[pos..nlIdx], onEvent)
+					let emitted = try self.EmitSpan(chunk, bs, pos, nlIdx, onEvent)
 					if emitted {
 						delivered += 1
 					}

@@ -463,3 +463,58 @@ fun TestStressParseLargeWatchNdjsonStream(t: ^testing.Test) {
 	t.Equal(events[count - 1].kind.WireName(), "BOOKMARK")
 	t.Equal(LatestResourceVersion(events.AsSlice()), (1000 + count - 1).ToString())
 }
+
+@Test
+fun TestWatchFastScannerParityAndLongUrlFallback(t: ^testing.Test) {
+	let limits = K8sLimits.Default()
+
+	// 1. Escaped keys/values and >16-key nested object cleanly fall back to DOM parser
+	let escapedLine = #"{"\u0074ype":"ADDED","object":{"metadata":{"resourceVersion":"77\u0038","a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10,"k":11,"l":12,"m":13,"n":14,"o":15,"p":16,"q":17}}}"#
+	match ParseWatchLine(escapedLine, limits) {
+		.Ok(ev) => {
+			t.Equal(ev.kind.WireName(), "ADDED")
+			t.Equal(ev.resourceVersion, "778")
+		}
+		.Err(e) => t.Fail("escaped/wide Watch line should pass via DOM fallback: " + e.ToString())
+	}
+
+	// 2. Duplicate keys inside nested metadata/object rejected fail-closed
+	let dupNested = #"{"type":"ADDED","object":{"metadata":{"name":"p1","name":"p2","resourceVersion":"1"}}}"#
+	match ParseWatchLine(dupNested, limits) {
+		.Ok(_) => t.Fail("nested duplicate key must fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "nested duplicate key")
+	}
+
+	// 3. Lone UTF-16 surrogate, unescaped control char, and trailing garbage rejected
+	match ParseWatchLine(#"{"type":"ADDED","object":{"s":"\uD800"}}"#, limits) {
+		.Ok(_) => t.Fail("lone surrogate must fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "lone surrogate")
+	}
+	match ParseWatchLine("{\"type\":\"ADDED\",\"object\":{\"s\":\"a\tb\"}}", limits) {
+		.Ok(_) => t.Fail("unescaped control char in JSON string must fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "unescaped control char")
+	}
+	match ParseWatchLine(#"{"type":"ADDED","object":{}} trailing"#, limits) {
+		.Ok(_) => t.Fail("trailing garbage must fail")
+		.Err(e) => AssertErrKind(t, e, .Parse, "trailing garbage")
+	}
+
+	// 4. Long URL (>128 bytes) exercises StringBuilder fallback and unreserved query fast path
+	let longName = "a".Repeat(60) + "." + "b".Repeat(60)
+	let longUrl = match BuildResourceUrl(
+		"https://very-long-kubernetes-control-plane.internal.example.com:6443/",
+		"/apis/apps/v1/",
+		"production-namespace",
+		"deployments",
+		longName,
+	) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail("long BuildResourceUrl failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(longUrl.Len() > 128)
+	t.Assert(longUrl.EndsWith("/deployments/" + longName))
+	t.Equal(PercentEncodeQueryValue("safe_value-1.2~ok"), "safe_value-1.2~ok")
+}

@@ -179,7 +179,7 @@ fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
 					match ReadHttpRequest(tcp) {
 						.Ok(req) => {
 							if !req.0.Contains("Authorization: Bearer race-token") ||
-									!req.0.Contains("User-Agent: lin-k8s/0.1.4") {
+									!req.0.Contains("User-Agent: lin-k8s/0.1.5") {
 								ok = false
 							}
 							if !WriteHttpResponse(
