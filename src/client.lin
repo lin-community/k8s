@@ -4,7 +4,9 @@
 
 import grove.err
 import grove.http as ghttp
+import std.crypto
 import std.strings
+import tls
 
 const DEFAULT_PATCH_CONTENT_TYPE: String = "application/merge-patch+json"
 const USER_AGENT: String = "lin-k8s/0.1.0"
@@ -13,6 +15,7 @@ const USER_AGENT: String = "lin-k8s/0.1.0"
 pub struct K8sClient {
 	pub config: KubeConfig
 	httpClient: ghttp.Client
+	mtlsConfig: ?tls.TlsClientConfig
 }
 
 fun MapGroveError(e: err.GroveError) -> K8sError {
@@ -29,12 +32,29 @@ fun MapGroveError(e: err.GroveError) -> K8sError {
 	K8sError.New(kind, e.message)
 }
 
-fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
-	let status = resp.status
-	if status >= 200 && status < 300 {
-		return .Ok(resp.Text())
+fun MapTlsError(msg: String) -> K8sError {
+	let lower = msg.ToAsciiLower()
+	if lower.Contains("body limit") || lower.Contains("exceeds 64 kib") {
+		return K8sError.New(.LimitExceeded, msg)
 	}
-	let body = resp.Text()
+	if lower.Contains("timeout") || lower.Contains("timed out") {
+		return K8sError.New(.Timeout, msg)
+	}
+	if lower.Contains("invalid config") {
+		return K8sError.New(.InvalidConfig, msg)
+	}
+	if lower.Contains("certificate_required") || lower.Contains("unknown_ca") ||
+			lower.Contains("bad_certificate") || lower.Contains("certificate_expired") ||
+			lower.Contains("decrypt_error") || lower.Contains("x509:") {
+		return K8sError.New(.Auth, msg)
+	}
+	K8sError.New(.Io, msg)
+}
+
+fun MapRawStatusResponse(status: I64, statusText: String, body: String) -> String ! K8sError {
+	if status >= 200 && status < 300 {
+		return .Ok(body)
+	}
 	let detail = if body.Len() > 256 {
 		String.FromBytes(body.Bytes()[0..256])
 	} else {
@@ -42,8 +62,8 @@ fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
 	}
 	let msg = if detail.Len() > 0 {
 		"HTTP " + status.ToString() + ": " + detail
-	} else if resp.statusText.Len() > 0 {
-		"HTTP " + status.ToString() + " " + resp.statusText
+	} else if statusText.Len() > 0 {
+		"HTTP " + status.ToString() + " " + statusText
 	} else {
 		"HTTP " + status.ToString()
 	}
@@ -62,20 +82,59 @@ fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
 	.Err(K8sError.NewWithStatus(.Http, status, msg))
 }
 
+fun MapStatusResponse(resp: ghttp.Response) -> String ! K8sError {
+	MapRawStatusResponse(resp.status, resp.statusText, resp.Text())
+}
+
 def K8sClient {
 	/// Constructs a validated `K8sClient` from `cfg`.
 	/// Redirect following is disabled so bearer tokens are never forwarded across hosts.
-	/// Fails closed with `K8sErrorKind.Unsupported` when client-certificate mTLS credentials are configured,
-	/// refusing to silently ignore or downgrade client certificates until `lin-community/tls` adds TLS 1.3 mTLS.
+	/// When client-certificate credentials are configured (`cfg.HasClientCert()`), configures
+	/// native RFC 8446 TLS 1.3 mutual TLS (`tls.TlsClientConfig.{clientCertPem, clientKeyPem}`)
+	/// and fails closed on unresolved paths, non-`https://` URLs, or cert/key mismatches.
 	pub fun New(cfg: KubeConfig) -> K8sClient ! K8sError {
 		try cfg.Validate()
-		if cfg.HasClientCert() {
-			return .Err(K8sError.New(
-				.Unsupported,
-				"client-certificate mTLS is not yet supported by lin-community/tls; refusing to silently ignore client credentials",
-			))
-		}
 		let serverUrl = try ValidateServerUrl(cfg.serverUrl)
+		var mtlsConfig: ?tls.TlsClientConfig = .None
+		if cfg.HasClientCert() {
+			if cfg.clientCertPem.Len() == 0 || cfg.clientKeyPem.Len() == 0 {
+				return .Err(K8sError.New(
+					.InvalidConfig,
+					"client certificate/key paths must be resolved via KubeConfig.ParseFile or ResolveClientCertFiles before creating K8sClient",
+				))
+			}
+			if !serverUrl.StartsWith("https://") {
+				return .Err(K8sError.New(.InvalidConfig, "client-certificate mTLS requires an https:// server URL"))
+			}
+			let certs = match tls.ParseX509PemBundle(cfg.clientCertPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(K8sError.New(.InvalidConfig, e))
+			}
+			let privKey = match crypto.PrivateKey.ParsePem(cfg.clientKeyPem.Bytes()) {
+				.Ok(k) => k
+				.Err(e) => return .Err(K8sError.New(.InvalidConfig, e.ToString()))
+			}
+			defer {
+				privKey.Zeroize()
+			}
+			match tls.ValidateLeafCertMatchesPrivateKey(certs[0], privKey) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(K8sError.New(.InvalidConfig, e))
+			}
+			var tcfg = tls.TlsClientConfig.Default()
+			tcfg.insecureSkipVerify = false
+			tcfg.readTimeoutMs = cfg.limits.timeoutMs
+			tcfg.writeTimeoutMs = cfg.limits.timeoutMs
+			if cfg.caPem.Len() > 0 {
+				match tcfg.AddRootCaPem(cfg.caPem) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(K8sError.New(.InvalidConfig, e))
+				}
+			}
+			tcfg.clientCertPem = cfg.clientCertPem
+			tcfg.clientKeyPem = cfg.clientKeyPem
+			mtlsConfig = .Some(tcfg)
+		}
 		let normalized = KubeConfig{
 			serverUrl: serverUrl
 			bearerToken: cfg.bearerToken
@@ -101,7 +160,7 @@ def K8sClient {
 			.Ok(c) => c
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		.Ok(K8sClient{ config: normalized; httpClient: httpClient })
+		.Ok(K8sClient{ config: normalized; httpClient: httpClient; mtlsConfig: mtlsConfig })
 	}
 
 	/// Builds an authenticated `RequestBuilder` with standard Kubernetes headers.
@@ -113,17 +172,58 @@ def K8sClient {
 		req
 	}
 
+	/// Executes an authenticated Kubernetes HTTP/HTTPS request, using native TLS 1.3 mTLS
+	/// when client-certificate credentials are configured.
+	fun ExecuteRequest(
+		self,
+		method: String,
+		fullUrl: String,
+		contentType: String,
+		bodyBytes: List[U8],
+	) -> String ! K8sError {
+		if let .Some(tcfg) = self.mtlsConfig {
+			let headers: Map[String, String] = [:]
+			headers.Set("Accept", "application/json")
+			headers.Set("User-Agent", USER_AGENT)
+			if self.config.bearerToken.Len() > 0 {
+				headers.Set("Authorization", "Bearer " + self.config.bearerToken)
+			}
+			if contentType.Len() > 0 {
+				headers.Set("Content-Type", contentType)
+			}
+			let resp = match tls.HttpsRequestWithLimits(
+				method,
+				fullUrl,
+				headers,
+				bodyBytes,
+				tcfg,
+				tls.DEFAULT_MAX_HEADER_BYTES,
+				self.config.limits.maxResponseBytes,
+			) {
+				.Ok(r) => r
+				.Err(e) => return .Err(MapTlsError(e))
+			}
+			return MapRawStatusResponse(resp.statusCode, resp.statusText, resp.BodyString())
+		}
+		var req = self.PrepareRequest(method, fullUrl)
+		if contentType.Len() > 0 {
+			req = req.BytesBody(contentType, bodyBytes)
+		}
+		let resp = match req.Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		MapStatusResponse(resp)
+	}
+
 	/// Fetches a single resource object as raw JSON (`GET <apiPath>/[namespaces/<ns>/]<resource>/<name>`).
 	pub fun GetResource(self, apiPath: String, namespace: String, resource: String, name: String) -> String ! K8sError {
 		if name.Len() == 0 {
 			return .Err(K8sError.New(.InvalidName, "resource name must not be empty"))
 		}
 		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
-		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		MapStatusResponse(resp)
+		let empty: List[U8] = []
+		self.ExecuteRequest("GET", fullUrl, "", empty)
 	}
 
 	/// Lists resources as raw JSON (`GET <apiPath>/[namespaces/<ns>/]<resource>[?labelSelector=...]`).
@@ -135,11 +235,8 @@ def K8sClient {
 		labelSelector: String,
 	) -> String ! K8sError {
 		let fullUrl = try BuildListUrl(self.config.serverUrl, apiPath, namespace, resource, labelSelector)
-		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		MapStatusResponse(resp)
+		let empty: List[U8] = []
+		self.ExecuteRequest("GET", fullUrl, "", empty)
 	}
 
 	/// Creates a resource from a JSON body (`POST <apiPath>/[namespaces/<ns>/]<resource>`).
@@ -151,11 +248,9 @@ def K8sClient {
 		bodyJson: String,
 	) -> String ! K8sError {
 		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, "")
-		let resp = match self.PrepareRequest("POST", fullUrl).JsonBody(bodyJson).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		MapStatusResponse(resp)
+		let bodyBytes = List[U8].WithCapacity(bodyJson.Len())
+		bodyBytes.AppendSlice(bodyJson.Bytes())
+		self.ExecuteRequest("POST", fullUrl, "application/json", bodyBytes)
 	}
 
 	/// Patches a resource using RFC 7396 JSON Merge Patch (`application/merge-patch+json`).
@@ -187,11 +282,7 @@ def K8sClient {
 		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
 		let bodyBytes = List[U8].WithCapacity(patchJson.Len())
 		bodyBytes.AppendSlice(patchJson.Bytes())
-		let resp = match self.PrepareRequest("PATCH", fullUrl).BytesBody(contentType, bodyBytes).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		MapStatusResponse(resp)
+		self.ExecuteRequest("PATCH", fullUrl, contentType, bodyBytes)
 	}
 
 	/// Deletes a resource object (`DELETE <apiPath>/[namespaces/<ns>/]<resource>/<name>`).
@@ -206,11 +297,8 @@ def K8sClient {
 			return .Err(K8sError.New(.InvalidName, "resource name must not be empty"))
 		}
 		let fullUrl = try BuildResourceUrl(self.config.serverUrl, apiPath, namespace, resource, name)
-		let resp = match self.PrepareRequest("DELETE", fullUrl).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		MapStatusResponse(resp)
+		let empty: List[U8] = []
+		self.ExecuteRequest("DELETE", fullUrl, "", empty)
 	}
 
 	/// Requests a bounded Watch stream (`?watch=true`) and parses the returned NDJSON events.
@@ -232,11 +320,8 @@ def K8sClient {
 			timeoutSeconds,
 			labelSelector,
 		)
-		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		let body = try MapStatusResponse(resp)
+		let empty: List[U8] = []
+		let body = try self.ExecuteRequest("GET", fullUrl, "", empty)
 		ParseWatchNdjson(body, self.config.limits)
 	}
 
@@ -261,11 +346,8 @@ def K8sClient {
 			timeoutSeconds,
 			labelSelector,
 		)
-		let resp = match self.PrepareRequest("GET", fullUrl).Send() {
-			.Ok(r) => r
-			.Err(e) => return .Err(MapGroveError(e))
-		}
-		let body = try MapStatusResponse(resp)
+		let empty: List[U8] = []
+		let body = try self.ExecuteRequest("GET", fullUrl, "", empty)
 		var stream = try WatchStream.New(self.config.limits, resourceVersion)
 		_ = try stream.Feed(body, onEvent)
 		_ = try stream.Finish(onEvent)

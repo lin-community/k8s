@@ -14,7 +14,7 @@ Pure-Lin lightweight Kubernetes REST & Watch API client built for [Lin](https://
   - Rejects duplicate JSON keys, unknown Watch event types, CRLF bearer token injection, non-string/invalid base64 CA certificates, and redirects (preventing Bearer token leaks across hosts).
   - Custom CA PEM verification enforced via `tls` with `insecureSkipVerify = false`.
 - **Generic Resource API**: `GetResource`, `ListResources`, `CreateResource`, `PatchResource` (`application/merge-patch+json`), `PatchResourceWithType`, `DeleteResource`, `WatchResources`, and `WatchStreamResources`.
-- **Kubeconfig Client-Certificate Parsing & Fail-Closed mTLS**: Decodes and strictly validates `client-certificate-data`, `client-key-data`, `client-certificate`, and `client-key` (X.509 + private key PEM via `tls` / `std.crypto`, rejecting half-configured pairs); `K8sClient.New` fails closed with `K8sErrorKind.Unsupported` when mTLS credentials are configured until `lin-community/tls` adds TLS 1.3 client-certificate handshakes.
+- **Kubeconfig Client-Certificate & Live TLS 1.3 mTLS**: Decodes and strictly validates `client-certificate-data`, `client-key-data`, `client-certificate`, and `client-key` (X.509 + private key PEM via `tls` / `std.crypto`, rejecting half-configured or mismatched pairs and plaintext `http://`), and authenticates over native RFC 8446 TLS 1.3 mutual TLS via `lin-community/tls`.
 - **Streaming `WatchStream`**: Incremental chunk-by-chunk NDJSON Watch parser with bounded `maxWatchLineBytes` line buffer, automatic `LastResourceVersion()` resume tracking, and callback early cancellation.
 - **Thread-Safe `Informer` Cache**: `std.sync.RwLock`-backed in-memory cache supporting `SyncListJson` + `ApplyWatchEvent`, bounded `maxItems` capacity, and lock-free `OnAdd` / `OnUpdate` / `OnDelete` callbacks.
 - **Typed Core Resources**: Strict JSON codecs for `ObjectMeta`, `Pod`, `Deployment`, `Service`, `ConfigMap`, and `Secret` (with `DecodeData`).
@@ -100,7 +100,7 @@ BenchValidateDns1123                 430.8 ns     21.1%     446.7 ns            
 ## Known Limitations
 
 - Provides a generic JSON resource interface rather than typed Kubernetes resource structs or CRD code generation.
-- Supports Bearer token authentication and custom root CA PEM verification; does not include client-certificate mTLS rotation or exec credential plugins.
+- Supports Bearer token authentication, custom root CA PEM verification, and native TLS 1.3 client-certificate mTLS; does not include automatic credential rotation or exec credential plugins.
 - `WatchResources` buffers the bounded response body and parses NDJSON events; unbounded long-lived streaming callbacks are deferred to a future release.
 - Relies on pure-Lin `tls >=0.5.0` and `grove >=0.7.0` (`features = ["http"]`) for HTTPS transport (TLS 1.3).
 

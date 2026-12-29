@@ -2,6 +2,7 @@
 
 import std.encoding
 import std.fs
+import std.net
 import std.sync
 import std.testing
 import tls
@@ -57,10 +58,30 @@ fun TestKubeConfigClientCertValidationAndFailClosed(t: ^testing.Test) {
 	t.Assert(cfg.clientKeyPem.Contains("BEGIN PRIVATE KEY"))
 	t.Assert(cfg.Validate().IsOk())
 
-	// K8sClient.New MUST fail closed with Unsupported (NEVER silently ignore/downgrade mTLS credentials).
-	match K8sClient.New(cfg) {
-		.Ok(_) => t.Fail("K8sClient.New must fail closed on mTLS until tls supports client certs")
-		.Err(e) => t.Assert(e.kind == .Unsupported)
+	// K8sClient.New now accepts valid mTLS https:// config directly (live TLS 1.3 mTLS)!
+	t.Assert(K8sClient.New(cfg).IsOk())
+
+	// Non-HTTPS server URL with client-cert credentials MUST fail closed with InvalidConfig.
+	var httpMtlsCfg = cfg
+	httpMtlsCfg.serverUrl = "http://127.0.0.1:6443"
+	match K8sClient.New(httpMtlsCfg) {
+		.Ok(_) => t.Fail("expected InvalidConfig for mTLS credentials over plaintext http://")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
+	}
+
+	// Mismatched client cert/key pair MUST fail closed with InvalidConfig.
+	let pair2 = match MakeValidClientCertAndKeyPem() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("cert/key gen 2 failed: " + e)
+			return
+		}
+	}
+	var mismatchCfg = cfg
+	mismatchCfg.clientKeyPem = pair2.1
+	match K8sClient.New(mismatchCfg) {
+		.Ok(_) => t.Fail("expected InvalidConfig for mismatched client cert and private key")
+		.Err(e) => t.Assert(e.kind == .InvalidConfig)
 	}
 
 	// 2. Half-configured mTLS (cert without key) must be rejected with InvalidConfig.
@@ -104,6 +125,239 @@ fun TestKubeConfigClientCertValidationAndFailClosed(t: ^testing.Test) {
 	t.Assert(fileCfg.HasClientCert())
 	t.Assert(fileCfg.clientCertPem.Contains("BEGIN CERTIFICATE"))
 	t.Assert(fileCfg.clientKeyPem.Contains("BEGIN PRIVATE KEY"))
+	t.Assert(K8sClient.New(fileCfg).IsOk())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackK8sMtlsLiveAuthAndUntrustedRejection(t: ^testing.Test) {
+	// 1. Build Client Root CA + CA-signed valid client cert (CN="system:admin")
+	let clientCaKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCaDer = match tls.BuildSignedEd25519CertDer(
+		clientCaKp,
+		"K8s Cluster Client CA",
+		clientCaKp.publicKey,
+		"K8s Cluster Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCaPem = tls.EncodePemBlock("CERTIFICATE", clientCaDer)
+
+	let validClientKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let validClientDer = match tls.BuildSignedEd25519CertDer(
+		clientCaKp,
+		"K8s Cluster Client CA",
+		validClientKp.publicKey,
+		"system:admin",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["system:admin"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let validClientCertPem = tls.EncodePemBlock("CERTIFICATE", validClientDer)
+	let validClientKeyPem = match tls.EncodeEd25519Pkcs8Pem(validClientKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Build rogue untrusted client cert signed by an unknown CA
+	let roguePair = match MakeValidClientCertAndKeyPem() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// 2. Build mTLS K8s API mock server requiring client certificates signed by clientCaPem
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	srvCfg.requireClientAuth = true
+	srvCfg.clientRootCaPem = clientCaPem
+	let srvCaPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => {
+			t.Fail("LocalAddr failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Server accepts 2 connections: #1 valid client cert (serves Pod JSON), #2 rogue client cert (rejected)
+	let serverTask = spawn {
+		// Connection 1: valid client cert
+		var tcp1 = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept1-err:" + e.ToString()
+		}
+		var stream1 = match tls.TlsServer.Accept(tcp1, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp1.Close()
+				return "tls1-err:" + e
+			}
+		}
+		let authCn = match stream1.PeerCert() {
+			.Some(c) => c.subjectCn
+			.None => ""
+		}
+		// Read HTTP request bytes
+		let reqBytes = match stream1.Read(4096) {
+			.Ok(bs) => bs
+			.Err(e) => {
+				stream1.Close()
+				return "read1-err:" + e
+			}
+		}
+		let reqText = String.FromBytes(reqBytes.AsSlice())
+		let body = #"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"mtls-pod","namespace":"payments","labels":{"authCn":""# +
+			authCn + "\"}}}"
+		let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+			body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+		_ = stream1.WriteString(resp)
+		stream1.Close()
+
+		// Connection 2: rogue untrusted client cert -> MUST fail closed
+		var tcp2 = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept2-err:" + e.ToString()
+		}
+		let rej = match tls.TlsServer.Accept(tcp2, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp2.Close()
+				e
+			}
+		}
+		if !reqText.Contains("GET /api/v1/namespaces/payments/pods/mtls-pod") {
+			return "bad-req-path"
+		}
+		"ok:" + authCn + "|rej:" + rej
+	}
+
+	// 3. Valid KubeConfig YAML -> K8sClient.GetResource over real TLS 1.3 mTLS
+	let validYaml = "apiVersion: v1\n" + "kind: Config\n" + "current-context: prod\n" + "clusters:\n" +
+		"- name: c1\n" + "  cluster:\n" + "    server: https://127.0.0.1:" + port.ToString() +
+		"\n" + "    certificate-authority-data: \"" + encoding.Base64Encode(srvCaPem.Bytes()) +
+		"\"\n" + "contexts:\n" + "- name: prod\n" + "  context:\n" + "    cluster: c1\n" +
+		"    user: admin\n" + "    namespace: payments\n" + "users:\n" + "- name: admin\n" +
+		"  user:\n" + "    client-certificate-data: \"" +
+		encoding.Base64Encode(validClientCertPem.Bytes()) + "\"\n" + "    client-key-data: \"" +
+		encoding.Base64Encode(validClientKeyPem.Bytes()) + "\"\n"
+	let validCfg = match KubeConfig.ParseYaml(validYaml) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("valid mTLS ParseYaml failed: " + e.ToString())
+			return
+		}
+	}
+	let validClient = match K8sClient.New(validCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("valid mTLS K8sClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	let podJson = match validClient.GetResource("/api/v1", "payments", "pods", "mtls-pod") {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("live mTLS GetResource failed: " + e.ToString())
+			""
+		}
+	}
+	let pod = match Pod.ParseJson(podJson) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Pod.ParseJson on mTLS response failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pod.metadata.name, "mtls-pod")
+	t.Equal(pod.metadata.labels.GetOr("authCn", ""), "system:admin")
+
+	// 4. Rogue untrusted client cert -> MUST fail closed!
+	let rogueCfg = KubeConfig{
+		serverUrl: "https://127.0.0.1:" + port.ToString()
+		caPem: srvCaPem
+		clientCertPem: roguePair.0
+		clientKeyPem: roguePair.1
+		defaultNamespace: "payments"
+	}
+	let rogueClient = match K8sClient.New(rogueCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("rogue K8sClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	match rogueClient.GetResource("/api/v1", "payments", "pods", "mtls-pod") {
+		.Ok(_) => t.Fail("expected live mTLS request with untrusted client cert to fail closed")
+		.Err(e) => t.Assert(e.kind == .Auth || e.kind == .Io)
+	}
+
+	let srvResult = serverTask.Join()
+	t.Assert(srvResult.StartsWith("ok:system:admin|rej:"))
+	t.Assert(srvResult.Contains("unknown authority"))
 }
 
 @Test
