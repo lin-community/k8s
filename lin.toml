@@ -1,7 +1,7 @@
 [package]
 name = "k8s"
 version = "0.1.3"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Kubernetes API client with kubeconfig YAML & client-cert validation, in-cluster auth, streaming WatchStream, thread-safe Informer cache, and typed core resources."
 description_zh = "纯 Lin 实现的 Kubernetes API 客户端，支持 kubeconfig YAML 与客户端证书校验、In-Cluster 凭据、流式 WatchStream、线程安全 Informer 缓存与核心资源强类型模型。"
