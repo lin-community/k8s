@@ -9,7 +9,7 @@ import std.strings
 import tls
 
 const DEFAULT_PATCH_CONTENT_TYPE: String = "application/merge-patch+json"
-const USER_AGENT: String = "lin-k8s/0.1.0"
+const USER_AGENT: String = "lin-k8s/0.1.4"
 
 /// Lightweight Kubernetes REST & Watch API client backed by `grove.http` and pure-Lin `tls`.
 pub struct K8sClient {

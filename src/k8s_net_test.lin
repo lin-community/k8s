@@ -155,7 +155,6 @@ fun AssertNetErrKind(t: ^testing.Test, err: K8sError, expected: K8sErrorKind, la
 	t.Equal(err.KindName(), K8sError.New(expected, "").KindName(), label + ": " + err.ToString())
 }
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 — place concurrent --race test first in file.
 @Test
 fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
@@ -179,7 +178,8 @@ fun TestConcurrentK8sClientRaceSafety(t: ^testing.Test) {
 					var tcp = tcp0
 					match ReadHttpRequest(tcp) {
 						.Ok(req) => {
-							if !req.0.Contains("Authorization: Bearer race-token") {
+							if !req.0.Contains("Authorization: Bearer race-token") ||
+									!req.0.Contains("User-Agent: lin-k8s/0.1.4") {
 								ok = false
 							}
 							if !WriteHttpResponse(
