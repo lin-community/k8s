@@ -32,7 +32,7 @@
 
 ```toml
 [dependencies]
-"lin-community/k8s" = "0.1.5"
+"lin-community/k8s" = "0.1.7"
 ```
 
 ## 快速开始
@@ -100,14 +100,14 @@ fun SyncAndWatch(listJson: String, ndjsonChunk: String) -> Unit ! k8s.K8sError {
 
 ## 性能基准
 
-实测于 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`）：
+实测于 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 5 .`）：
 
-| 基准项 | `0.1.4` | `0.1.5` | 加速比 | 堆分配 (`0.1.4 -> 0.1.5`) |
+| 基准项 | `0.1.4` | `0.1.7` | 加速比 | 堆分配 (`0.1.4 -> 0.1.7`) |
 | --- | --- | --- | --- | --- |
-| `BenchParseWatchNdjson100` | `887.2 us` (`17.8 MB/s`) | **`95.9 us`** (`164.9 MB/s`) | **9.25×** | `356.2 KB / 2,003a` -> **`9.9 KB / 7a`** |
-| `BenchBuildResourceUrl` | `763.9 ns` | **`474.4 ns`** | **1.61×** | `177 B / 3a` -> **`81 B / 1a`** |
-| `BenchValidateDns1123` | `33.3 ns` | **`30.8 ns`** | **1.08×** | `0 B / 0a` -> **`0 B / 0a`** |
-| `BenchParseKubeconfig` | `27.4 us` | **`27.5 us`** | `1.00×` | `7.8 KB / 74a` -> **`7.7 KB / 71a`** |
+| `BenchParseWatchNdjson100` | `887.2 us` (`17.8 MB/s`) | **`107.6 us`** (`147.1 MB/s`) | **8.25×** | `356.2 KB / 2,003a` -> **`5.1 KB / 2a`** |
+| `BenchBuildResourceUrl` | `763.9 ns` | **`602.7 ns`** | **1.27×** | `177 B / 3a` -> **`78 B / 1a`** |
+| `BenchValidateDns1123` | `33.3 ns` | **`32.2 ns`** | **1.03×** | `0 B / 0a` -> **`0 B / 0a`** |
+| `BenchParseKubeconfig` | `27.4 us` | **`15.7 us`** | **1.75×** | `7.8 KB / 74a` -> **`7.0 KB / 58a`** |
 
 ## 已知限制（Known Limitations）
 

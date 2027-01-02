@@ -60,13 +60,17 @@ fun MapRawStatusResponse(status: I64, statusText: String, body: String) -> Strin
 	} else {
 		body
 	}
-	let msg = if detail.Len() > 0 {
-		"HTTP " + status.ToString() + ": " + detail
+	let sb = StringBuilder.WithCapacity(24 + detail.Len() + statusText.Len())
+	sb.Append("HTTP ")
+	sb.AppendI64(status)
+	if detail.Len() > 0 {
+		sb.Append(": ")
+		sb.Append(detail)
 	} else if statusText.Len() > 0 {
-		"HTTP " + status.ToString() + " " + statusText
-	} else {
-		"HTTP " + status.ToString()
+		sb.AppendByte(b' ')
+		sb.Append(statusText)
 	}
+	let msg = sb.Build()
 	if status == 401 || status == 403 {
 		return .Err(K8sError.NewWithStatus(.Auth, status, msg))
 	}

@@ -54,7 +54,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Unit and integration tests
         shell: bash
@@ -70,6 +70,9 @@ jobs:
             echo "::error::k8s ran no tests"
             exit 1
           fi
+
+      - name: Opt-speed tests
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests (Linux)
         if: runner.os == 'Linux'

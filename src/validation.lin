@@ -112,6 +112,10 @@ pub fun ValidateObjectName(name: String) -> Unit ! K8sError {
 
 fun ValidateApiPathEnd(raw: Slice[U8]) -> I64 ! K8sError {
 	var end = raw.Len()
+	if end == 7 && raw[0] == b'/' && raw[1] == b'a' && raw[2] == b'p' && raw[3] == b'i' &&
+			raw[4] == b'/' && raw[5] == b'v' && raw[6] == b'1' {
+		return .Ok(7)
+	}
 	if end == 0 || end > MAX_API_PATH_LEN {
 		return .Err(K8sError.New(.InvalidName, "invalid apiPath length"))
 	}
@@ -462,7 +466,11 @@ pub fun BuildListUrl(
 		return .Ok(base)
 	}
 	let encoded = PercentEncodeQueryValue(labelSelector)
-	.Ok(base + "?labelSelector=" + encoded)
+	let sb = StringBuilder.WithCapacity(base.Len() + 15 + encoded.Len())
+	sb.Append(base)
+	sb.Append("?labelSelector=")
+	sb.Append(encoded)
+	.Ok(sb.Build())
 }
 
 /// Builds a validated Kubernetes Watch URL with optional `resourceVersion`, `timeoutSeconds`, and `labelSelector`.

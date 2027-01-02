@@ -2,6 +2,7 @@
 //! `OnAdd` / `OnUpdate` / `OnDelete` event callbacks, and bounded item capacity.
 
 import std.json
+import std.strings
 import std.sync
 
 /// Default maximum number of cached Kubernetes objects held in an `Informer`.
@@ -64,7 +65,11 @@ struct InformerState {
 
 fun MakeCacheKey(namespace: String, name: String) -> String {
 	if namespace.Len() > 0 {
-		return namespace + "/" + name
+		let sb = StringBuilder.WithCapacity(namespace.Len() + 1 + name.Len())
+		sb.Append(namespace)
+		sb.AppendByte(b'/')
+		sb.Append(name)
+		return sb.Build()
 	}
 	name
 }

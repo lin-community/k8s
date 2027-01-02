@@ -1,0 +1,292 @@
+//! Zero-GC Kubernetes Watch event line and `metadata.resourceVersion` fast scanner.
+
+struct MetaScanResult {
+	nextPos: I64
+	rvStart: I64
+	rvEnd: I64
+}
+
+@NoGC
+fun ScanMetadataObject(bs: Slice[U8], pos: I64, end: I64, depth: I64) -> MetaScanResult {
+	if depth > 64 {
+		return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+	}
+	var i = SkipJsonWs(bs, pos + 1, end)
+	if i < end && bs[i] == b'}' {
+		return MetaScanResult{ nextPos: i + 1; rvStart: -1; rvEnd: -1 }
+	}
+	var kStarts = Array[I64, 16].Zero()
+	var kEnds = Array[I64, 16].Zero()
+	var kCount: I64 = 0
+	var rvStart: I64 = -1
+	var rvEnd: I64 = -1
+	for {
+		let ksRes = ScanJsonString(bs, i, end)
+		if ksRes.nextPos < 0 {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		if ksRes.hasEscape || kCount >= 16 {
+			return MetaScanResult{ nextPos: -2; rvStart: -1; rvEnd: -1 }
+		}
+		let ks = i + 1
+		let ke = ksRes.nextPos - 1
+		var prev: I64 = 0
+		for prev < kCount {
+			if SlicesEqualSpan(bs, ks, ke, kStarts[prev], kEnds[prev]) {
+				return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+			}
+			prev += 1
+		}
+		kStarts[kCount] = ks
+		kEnds[kCount] = ke
+		kCount += 1
+		let isRv = ke - ks == 15 && SpanEqLit(bs, ks, ke, b"resourceVersion")
+		i = SkipJsonWs(bs, ksRes.nextPos, end)
+		if i >= end || bs[i] != b':' {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		i = SkipJsonWs(bs, i + 1, end)
+		var valNext: I64 = -1
+		if isRv && i < end && bs[i] == b'"' {
+			let vs = ScanJsonString(bs, i, end)
+			if vs.nextPos < 0 {
+				return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+			}
+			if vs.hasEscape {
+				return MetaScanResult{ nextPos: -2; rvStart: -1; rvEnd: -1 }
+			}
+			rvStart = i + 1
+			rvEnd = vs.nextPos - 1
+			valNext = vs.nextPos
+		} else {
+			valNext = ScanJsonValue(bs, i, end, depth)
+			if valNext < 0 {
+				return MetaScanResult{ nextPos: valNext; rvStart: -1; rvEnd: -1 }
+			}
+		}
+		i = SkipJsonWs(bs, valNext, end)
+		if i >= end {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		if bs[i] == b',' {
+			i = SkipJsonWs(bs, i + 1, end)
+			continue
+		}
+		if bs[i] == b'}' {
+			return MetaScanResult{ nextPos: i + 1; rvStart: rvStart; rvEnd: rvEnd }
+		}
+		return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+	}
+}
+
+@NoGC
+fun ScanWatchObject(bs: Slice[U8], pos: I64, end: I64, depth: I64) -> MetaScanResult {
+	if depth > 64 {
+		return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+	}
+	var i = SkipJsonWs(bs, pos + 1, end)
+	if i < end && bs[i] == b'}' {
+		return MetaScanResult{ nextPos: i + 1; rvStart: -1; rvEnd: -1 }
+	}
+	var kStarts = Array[I64, 16].Zero()
+	var kEnds = Array[I64, 16].Zero()
+	var kCount: I64 = 0
+	var rvStart: I64 = -1
+	var rvEnd: I64 = -1
+	for {
+		let ksRes = ScanJsonString(bs, i, end)
+		if ksRes.nextPos < 0 {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		if ksRes.hasEscape || kCount >= 16 {
+			return MetaScanResult{ nextPos: -2; rvStart: -1; rvEnd: -1 }
+		}
+		let ks = i + 1
+		let ke = ksRes.nextPos - 1
+		var prev: I64 = 0
+		for prev < kCount {
+			if SlicesEqualSpan(bs, ks, ke, kStarts[prev], kEnds[prev]) {
+				return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+			}
+			prev += 1
+		}
+		kStarts[kCount] = ks
+		kEnds[kCount] = ke
+		kCount += 1
+		let isMeta = ke - ks == 8 && SpanEqLit(bs, ks, ke, b"metadata")
+		i = SkipJsonWs(bs, ksRes.nextPos, end)
+		if i >= end || bs[i] != b':' {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		i = SkipJsonWs(bs, i + 1, end)
+		var valNext: I64 = -1
+		if isMeta && i < end && bs[i] == b'{' {
+			let mRes = ScanMetadataObject(bs, i, end, depth + 1)
+			if mRes.nextPos < 0 {
+				return mRes
+			}
+			rvStart = mRes.rvStart
+			rvEnd = mRes.rvEnd
+			valNext = mRes.nextPos
+		} else {
+			valNext = ScanJsonValue(bs, i, end, depth)
+			if valNext < 0 {
+				return MetaScanResult{ nextPos: valNext; rvStart: -1; rvEnd: -1 }
+			}
+		}
+		i = SkipJsonWs(bs, valNext, end)
+		if i >= end {
+			return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+		}
+		if bs[i] == b',' {
+			i = SkipJsonWs(bs, i + 1, end)
+			continue
+		}
+		if bs[i] == b'}' {
+			return MetaScanResult{ nextPos: i + 1; rvStart: rvStart; rvEnd: rvEnd }
+		}
+		return MetaScanResult{ nextPos: -1; rvStart: -1; rvEnd: -1 }
+	}
+}
+
+struct WatchLineScan {
+	ok: Bool
+	kindCode: I64
+	objStart: I64
+	objEnd: I64
+	rvStart: I64
+	rvEnd: I64
+}
+
+@NoGC
+fun MatchWatchKindBytes(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	let n = end - start
+	if n == 5 {
+		if SpanEqLit(bs, start, end, b"ADDED") {
+			return 0
+		}
+		if SpanEqLit(bs, start, end, b"ERROR") {
+			return 4
+		}
+		return -1
+	}
+	if n == 8 {
+		if SpanEqLit(bs, start, end, b"MODIFIED") {
+			return 1
+		}
+		if SpanEqLit(bs, start, end, b"BOOKMARK") {
+			return 3
+		}
+		return -1
+	}
+	if n == 7 && SpanEqLit(bs, start, end, b"DELETED") {
+		return 2
+	}
+	-1
+}
+
+@NoGC
+fun ScanWatchLineFast(bs: Slice[U8], start: I64, end: I64) -> WatchLineScan {
+	let fail = WatchLineScan{
+		ok: false
+		kindCode: -1
+		objStart: -1
+		objEnd: -1
+		rvStart: -1
+		rvEnd: -1
+	}
+	var i = SkipJsonWs(bs, start, end)
+	if i >= end || bs[i] != b'{' {
+		return fail
+	}
+	i = SkipJsonWs(bs, i + 1, end)
+	if i >= end || bs[i] == b'}' {
+		return fail
+	}
+	var kStarts = Array[I64, 16].Zero()
+	var kEnds = Array[I64, 16].Zero()
+	var kCount: I64 = 0
+	var kindCode: I64 = -1
+	var objStart: I64 = -1
+	var objEnd: I64 = -1
+	var rvStart: I64 = -1
+	var rvEnd: I64 = -1
+	for {
+		let ksRes = ScanJsonString(bs, i, end)
+		if ksRes.nextPos < 0 || ksRes.hasEscape || kCount >= 16 {
+			return fail
+		}
+		let ks = i + 1
+		let ke = ksRes.nextPos - 1
+		var prev: I64 = 0
+		for prev < kCount {
+			if SlicesEqualSpan(bs, ks, ke, kStarts[prev], kEnds[prev]) {
+				return fail
+			}
+			prev += 1
+		}
+		kStarts[kCount] = ks
+		kEnds[kCount] = ke
+		kCount += 1
+		let isType = ke - ks == 4 && SpanEqLit(bs, ks, ke, b"type")
+		let isObj = ke - ks == 6 && SpanEqLit(bs, ks, ke, b"object")
+		i = SkipJsonWs(bs, ksRes.nextPos, end)
+		if i >= end || bs[i] != b':' {
+			return fail
+		}
+		i = SkipJsonWs(bs, i + 1, end)
+		var valNext: I64 = -1
+		if isType {
+			let vs = ScanJsonString(bs, i, end)
+			if vs.nextPos < 0 || vs.hasEscape {
+				return fail
+			}
+			kindCode = MatchWatchKindBytes(bs, i + 1, vs.nextPos - 1)
+			if kindCode < 0 {
+				return fail
+			}
+			valNext = vs.nextPos
+		} else if isObj {
+			if i >= end || bs[i] != b'{' {
+				return fail
+			}
+			objStart = i
+			let oRes = ScanWatchObject(bs, i, end, 2)
+			if oRes.nextPos < 0 {
+				return fail
+			}
+			objEnd = oRes.nextPos
+			rvStart = oRes.rvStart
+			rvEnd = oRes.rvEnd
+			valNext = oRes.nextPos
+		} else {
+			valNext = ScanJsonValue(bs, i, end, 1)
+			if valNext < 0 {
+				return fail
+			}
+		}
+		i = SkipJsonWs(bs, valNext, end)
+		if i >= end {
+			return fail
+		}
+		if bs[i] == b',' {
+			i = SkipJsonWs(bs, i + 1, end)
+			continue
+		}
+		if bs[i] == b'}' {
+			i = SkipJsonWs(bs, i + 1, end)
+			if i != end || kindCode < 0 || objStart < 0 {
+				return fail
+			}
+			return WatchLineScan{
+				ok: true
+				kindCode: kindCode
+				objStart: objStart
+				objEnd: objEnd
+				rvStart: rvStart
+				rvEnd: rvEnd
+			}
+		}
+		return fail
+	}
+}

@@ -1,0 +1,322 @@
+//! Zero-GC JSON primitive, string, number, array, and object structural scanner
+//! used by the fast Kubernetes Watch NDJSON event parser.
+
+@NoGC
+fun IsAsciiBlankSlice(data: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i]
+		if b != b' ' && b != b'\t' && b != b'\r' {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun IsJsonWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
+@NoGC
+fun SkipJsonWs(bs: Slice[U8], pos: I64, end: I64) -> I64 {
+	var i = pos
+	for i < end && IsJsonWs(bs[i]) {
+		i += 1
+	}
+	i
+}
+
+@Inline
+@NoGC
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
+}
+
+@NoGC
+fun ParseHex4(bs: Slice[U8], pos: I64, end: I64) -> I64 {
+	if pos + 4 > end {
+		return -1
+	}
+	let h0 = HexVal(bs[pos])
+	let h1 = HexVal(bs[pos + 1])
+	let h2 = HexVal(bs[pos + 2])
+	let h3 = HexVal(bs[pos + 3])
+	if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+		return -1
+	}
+	(h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+struct StrScanResult {
+	nextPos: I64
+	hasEscape: Bool
+}
+
+@NoGC
+fun ScanJsonString(bs: Slice[U8], pos: I64, end: I64) -> StrScanResult {
+	if pos >= end || bs[pos] != b'"' {
+		return StrScanResult{ nextPos: -1; hasEscape: false }
+	}
+	var i = pos + 1
+	var hasEsc = false
+	for i < end {
+		let b = bs[i]
+		if b == b'"' {
+			return StrScanResult{ nextPos: i + 1; hasEscape: hasEsc }
+		}
+		if b < 0x20u8 {
+			return StrScanResult{ nextPos: -1; hasEscape: false }
+		}
+		if b == b'\\' {
+			hasEsc = true
+			i += 1
+			if i >= end {
+				return StrScanResult{ nextPos: -1; hasEscape: false }
+			}
+			let esc = bs[i]
+			if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' ||
+					esc == b'n' || esc == b'r' || esc == b't' {
+				i += 1
+			} else if esc == b'u' {
+				let cu = ParseHex4(bs, i + 1, end)
+				if cu < 0 {
+					return StrScanResult{ nextPos: -1; hasEscape: false }
+				}
+				i += 5
+				if cu >= 0xDC00 && cu <= 0xDFFF {
+					return StrScanResult{ nextPos: -1; hasEscape: false }
+				}
+				if cu >= 0xD800 && cu <= 0xDBFF {
+					if i + 6 > end || bs[i] != b'\\' || bs[i + 1] != b'u' {
+						return StrScanResult{ nextPos: -1; hasEscape: false }
+					}
+					let low = ParseHex4(bs, i + 2, end)
+					if low < 0xDC00 || low > 0xDFFF {
+						return StrScanResult{ nextPos: -1; hasEscape: false }
+					}
+					i += 6
+				}
+			} else {
+				return StrScanResult{ nextPos: -1; hasEscape: false }
+			}
+		} else {
+			i += 1
+		}
+	}
+	StrScanResult{ nextPos: -1; hasEscape: false }
+}
+
+@NoGC
+fun ScanJsonNumber(bs: Slice[U8], pos: I64, end: I64) -> I64 {
+	var i = pos
+	if i < end && bs[i] == b'-' {
+		i += 1
+	}
+	if i >= end {
+		return -1
+	}
+	if bs[i] == b'0' {
+		i += 1
+	} else if bs[i] >= b'1' && bs[i] <= b'9' {
+		i += 1
+		for i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+			i += 1
+		}
+	} else {
+		return -1
+	}
+	if i < end && bs[i] == b'.' {
+		i += 1
+		if i >= end || bs[i] < b'0' || bs[i] > b'9' {
+			return -1
+		}
+		for i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+			i += 1
+		}
+	}
+	if i < end && (bs[i] == b'e' || bs[i] == b'E') {
+		i += 1
+		if i < end && (bs[i] == b'+' || bs[i] == b'-') {
+			i += 1
+		}
+		if i >= end || bs[i] < b'0' || bs[i] > b'9' {
+			return -1
+		}
+		for i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+			i += 1
+		}
+	}
+	i
+}
+
+@Inline
+@NoGC
+fun SlicesEqualSpan(bs: Slice[U8], s1: I64, e1: I64, s2: I64, e2: I64) -> Bool {
+	let n = e1 - s1
+	if n != e2 - s2 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if bs[s1 + i] != bs[s2 + i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun SpanEqLit(bs: Slice[U8], start: I64, end: I64, lit: Slice[U8]) -> Bool {
+	let n = end - start
+	if n != lit.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if bs[start + i] != lit[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun ScanJsonArray(bs: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 {
+	if depth > 64 {
+		return -1
+	}
+	var i = SkipJsonWs(bs, pos + 1, end)
+	if i < end && bs[i] == b']' {
+		return i + 1
+	}
+	for {
+		let nextPos = ScanJsonValue(bs, i, end, depth)
+		if nextPos < 0 {
+			return nextPos
+		}
+		i = SkipJsonWs(bs, nextPos, end)
+		if i >= end {
+			return -1
+		}
+		if bs[i] == b',' {
+			i = SkipJsonWs(bs, i + 1, end)
+			continue
+		}
+		if bs[i] == b']' {
+			return i + 1
+		}
+		return -1
+	}
+}
+
+@NoGC
+fun ScanJsonObject(bs: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 {
+	if depth > 64 {
+		return -1
+	}
+	var i = SkipJsonWs(bs, pos + 1, end)
+	if i < end && bs[i] == b'}' {
+		return i + 1
+	}
+	var kStarts = Array[I64, 16].Zero()
+	var kEnds = Array[I64, 16].Zero()
+	var kCount: I64 = 0
+	for {
+		let ksRes = ScanJsonString(bs, i, end)
+		if ksRes.nextPos < 0 {
+			return -1
+		}
+		if ksRes.hasEscape || kCount >= 16 {
+			return -2
+		}
+		let ks = i + 1
+		let ke = ksRes.nextPos - 1
+		var prev: I64 = 0
+		for prev < kCount {
+			if SlicesEqualSpan(bs, ks, ke, kStarts[prev], kEnds[prev]) {
+				return -1
+			}
+			prev += 1
+		}
+		kStarts[kCount] = ks
+		kEnds[kCount] = ke
+		kCount += 1
+		i = SkipJsonWs(bs, ksRes.nextPos, end)
+		if i >= end || bs[i] != b':' {
+			return -1
+		}
+		i = SkipJsonWs(bs, i + 1, end)
+		let valNext = ScanJsonValue(bs, i, end, depth)
+		if valNext < 0 {
+			return valNext
+		}
+		i = SkipJsonWs(bs, valNext, end)
+		if i >= end {
+			return -1
+		}
+		if bs[i] == b',' {
+			i = SkipJsonWs(bs, i + 1, end)
+			continue
+		}
+		if bs[i] == b'}' {
+			return i + 1
+		}
+		return -1
+	}
+}
+
+@NoGC
+fun ScanJsonValue(bs: Slice[U8], pos: I64, end: I64, depth: I64) -> I64 {
+	if pos >= end {
+		return -1
+	}
+	let b = bs[pos]
+	if b == b'"' {
+		return ScanJsonString(bs, pos, end).nextPos
+	}
+	if b == b'{' {
+		return ScanJsonObject(bs, pos, end, depth + 1)
+	}
+	if b == b'[' {
+		return ScanJsonArray(bs, pos, end, depth + 1)
+	}
+	if b == b't' {
+		if pos + 4 <= end && bs[pos + 1] == b'r' && bs[pos + 2] == b'u' && bs[pos + 3] == b'e' {
+			return pos + 4
+		}
+		return -1
+	}
+	if b == b'f' {
+		if pos + 5 <= end && bs[pos + 1] == b'a' && bs[pos + 2] == b'l' &&
+				bs[pos + 3] == b's' && bs[pos + 4] == b'e' {
+			return pos + 5
+		}
+		return -1
+	}
+	if b == b'n' {
+		if pos + 4 <= end && bs[pos + 1] == b'u' && bs[pos + 2] == b'l' && bs[pos + 3] == b'l' {
+			return pos + 4
+		}
+		return -1
+	}
+	if b == b'-' || (b >= b'0' && b <= b'9') {
+		return ScanJsonNumber(bs, pos, end)
+	}
+	-1
+}

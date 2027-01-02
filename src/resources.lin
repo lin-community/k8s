@@ -3,12 +3,21 @@
 
 import std.encoding
 import std.json
+import std.strings
 
 fun ParseJsonObject(raw: String, kindName: String) -> json.Value ! K8sError {
 	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }
 	let root = match json.ParseWith(raw, opts) {
 		.Ok(v) => v
-		.Err(e) => return .Err(K8sError.New(.Parse, "invalid " + kindName + " JSON: " + e.ToString()))
+		.Err(e) => {
+			let msg = e.ToString()
+			let sb = StringBuilder.WithCapacity(16 + kindName.Len() + msg.Len())
+			sb.Append("invalid ")
+			sb.Append(kindName)
+			sb.Append(" JSON: ")
+			sb.Append(msg)
+			return .Err(K8sError.New(.Parse, sb.Build()))
+		}
 	}
 	match root {
 		.Obj(_) => .Ok(root)
@@ -523,7 +532,15 @@ def Secret {
 		}
 		match encoding.Base64Decode(b64) {
 			.Ok(bs) => .Ok(bs)
-			.Err(e) => .Err(K8sError.New(.Parse, "invalid base64 in secret data[" + key + "]: " + e.ToString()))
+			.Err(e) => {
+				let msg = e.ToString()
+				let sb = StringBuilder.WithCapacity(36 + key.Len() + msg.Len())
+				sb.Append("invalid base64 in secret data[")
+				sb.Append(key)
+				sb.Append("]: ")
+				sb.Append(msg)
+				.Err(K8sError.New(.Parse, sb.Build()))
+			}
 		}
 	}
 

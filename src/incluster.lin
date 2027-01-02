@@ -13,7 +13,15 @@ pub const DEFAULT_SERVICE_ACCOUNT_DIR: String = "/var/run/secrets/kubernetes.io/
 fun ReadBoundedFileText(filePath: String, maxBytes: I64, label: String) -> String ! K8sError {
 	let meta = match fs.Stat(filePath) {
 		.Ok(m) => m
-		.Err(e) => return .Err(K8sError.New(.Io, "failed to stat in-cluster " + label + ": " + e.ToString()))
+		.Err(e) => {
+			let msg = e.ToString()
+			let sb = StringBuilder.WithCapacity(28 + label.Len() + msg.Len())
+			sb.Append("failed to stat in-cluster ")
+			sb.Append(label)
+			sb.Append(": ")
+			sb.Append(msg)
+			return .Err(K8sError.New(.Io, sb.Build()))
+		}
 	}
 	if !meta.isFile {
 		return .Err(K8sError.New(.InvalidConfig, "in-cluster " + label + " is not a regular file"))
@@ -23,7 +31,15 @@ fun ReadBoundedFileText(filePath: String, maxBytes: I64, label: String) -> Strin
 	}
 	match fs.ReadText(filePath) {
 		.Ok(text) => .Ok(text)
-		.Err(e) => .Err(K8sError.New(.Io, "failed to read in-cluster " + label + ": " + e.ToString()))
+		.Err(e) => {
+			let msg = e.ToString()
+			let sb = StringBuilder.WithCapacity(28 + label.Len() + msg.Len())
+			sb.Append("failed to read in-cluster ")
+			sb.Append(label)
+			sb.Append(": ")
+			sb.Append(msg)
+			.Err(K8sError.New(.Io, sb.Build()))
+		}
 	}
 }
 
@@ -36,12 +52,19 @@ fun FormatInClusterServerUrl(host: String, port: String) -> String ! K8sError {
 	if p.Len() == 0 {
 		return .Err(K8sError.New(.InvalidConfig, "KUBERNETES_SERVICE_PORT is missing or empty"))
 	}
-	let raw = if h.Contains(":") && !h.StartsWith("[") {
-		"https://[" + h + "]:" + p
+	let sb = StringBuilder.WithCapacity(12 + h.Len() + p.Len())
+	if h.Contains(":") && !h.StartsWith("[") {
+		sb.Append("https://[")
+		sb.Append(h)
+		sb.Append("]:")
+		sb.Append(p)
 	} else {
-		"https://" + h + ":" + p
+		sb.Append("https://")
+		sb.Append(h)
+		sb.AppendByte(b':')
+		sb.Append(p)
 	}
-	ValidateServerUrl(raw)
+	ValidateServerUrl(sb.Build())
 }
 
 def KubeConfig {

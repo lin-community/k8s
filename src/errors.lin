@@ -1,5 +1,7 @@
 //! Structured error types and pre-allocation limits for the pure-Lin Kubernetes client.
 
+import std.strings
+
 /// Categories of errors returned by `k8s` operations.
 pub enum K8sErrorKind {
 	InvalidConfig
@@ -24,11 +26,13 @@ pub struct K8sError {
 
 def K8sError {
 	/// Creates a new `K8sError` without an HTTP status code.
+	@Cold
 	pub fun New(kind: K8sErrorKind, message: String) -> K8sError {
 		K8sError{ kind: kind; statusCode: 0; message: message }
 	}
 
 	/// Creates a new `K8sError` associated with an HTTP status code.
+	@Cold
 	pub fun NewWithStatus(kind: K8sErrorKind, statusCode: I64, message: String) -> K8sError {
 		K8sError{ kind: kind; statusCode: statusCode; message: message }
 	}
@@ -54,11 +58,17 @@ def K8sError {
 def K8sError: ToString {
 	/// Formats as `"k8s [<Kind>]: <message>"` or `"k8s [<Kind> <status>]: <message>"`.
 	pub fun ToString(self) -> String {
+		let kind = self.KindName()
+		let sb = StringBuilder.WithCapacity(16 + kind.Len() + self.message.Len())
+		sb.Append("k8s [")
+		sb.Append(kind)
 		if self.statusCode > 0 {
-			"k8s [" + self.KindName() + " " + self.statusCode.ToString() + "]: " + self.message
-		} else {
-			"k8s [" + self.KindName() + "]: " + self.message
+			sb.AppendByte(b' ')
+			sb.AppendI64(self.statusCode)
 		}
+		sb.Append("]: ")
+		sb.Append(self.message)
+		sb.Build()
 	}
 }
 
